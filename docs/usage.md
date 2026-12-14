@@ -75,7 +75,7 @@ A block is two things:
 
 ### The `Block` interface
 
-From `sdk/src/main/kotlin/hermod/sdk/Block.kt`:
+From `sdk/src/main/kotlin/yggdrasil/hermod/sdk/Block.kt`:
 
 ```kotlin
 typealias Record = Map<String, String?>

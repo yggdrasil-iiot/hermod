@@ -138,7 +138,7 @@ depends on the internals of another — they meet only at standards-only interfa
 **Role: own the *nouns* at the edge.** This project answers the first responsibility from
 [§1](#1-the-problem--the-whitespace) — taking unstandardized, drift-prone edge data and giving
 it a governed, versioned, machine-checkable shape *before* it ever reaches the bus. It is a
-Java project (Eclipse Tahu + Eclipse Paho + HiveMQ CE, Apache-2.0) with 142 pure-logic tests,
+Java project (Eclipse Tahu + Eclipse Paho + HiveMQ CE, Apache-2.0) with 205 pure-logic tests,
 organized so the edge namespace is something you can *govern with a gate*, not just document.
 
 The governance assets, by module:
@@ -290,15 +290,23 @@ Sources for this slice:
 
 ### 4.3 Honest gap (built vs designed)
 
-One segment of the full loop is **roadmap, not built**: pillar-①/Sparkplug **NCMD edge
-authorization** is not yet wired into the running loop — the built PoV closes between ② and ③ on
-a shared OPC-UA sim, without ① in the command path. That gap does **not** leave the built loop
-unauthorized, however: hermod **R1 already enforces its own deny-by-default command policy +
-EURange validation** on every governed write, so authorization is enforced *inside* the
-two-pillar loop today. The roadmap item is to additionally enforce authorization at the edge via
-① NCMD, making the loop authorized in two independent places (mirroring ①'s own
-authorizer/broker-ACL/CI projection). Until then: **the two-pillar loop is built and proven; the
-①-NCMD edge-authorization segment is designed.**
+One link in the full loop remains **roadmap, not yet closed end to end**: hermod's **R2** Sparkplug
+B **NCMD** apply path is **built and is now the default** (`HERMOD_APPLY_MODE` unset, blank, or
+`ncmd`) — hermod sends `opcua.write` / `opcua.call` as Sparkplug NCMD over MQTT to **Heimdall**
+(Bifrost's command edge), which authorizes each command against its policy and applies it over OPC
+UA — and passed `scripts/run-r2-ncmd-gate.sh` on 2026-11-10 (happy path, repeated activate, human
+veto with reverse NCMD restore, a rogue command for an unlisted node denied by Heimdall, an
+out-of-range rogue value denied by Heimdall, and fail-closed when Heimdall is down; details in
+`docs/architecture.md`). However, the two-pillar integration PoV gate
+(`scripts/run-integration-pov-gate.sh`, ②+③ on a shared OPC-UA sim) still sets
+`HERMOD_APPLY_MODE=direct` explicitly (bypassing Heimdall), so the closed loop observe → drift →
+proposal → approved → governed write has not been run end to end through Heimdall. That gap does
+**not** leave the built loop unauthorized, however: hermod **R1 enforces its own deny-by-default
+command policy + EURange validation** on every governed write, so authorization is enforced
+*inside* the two-pillar loop today. The remaining gap is running the closed loop with the NCMD path
+so one gate proves the loop authorized both inside hermod and at the edge. Until then: **the
+two-pillar loop (R1 direct) and the ①-NCMD edge-authorization path (R2 via Heimdall) are each built
+and proven; closing the full loop through Heimdall in one gate is roadmap.**
 
 ### Diagram 2 — the loop as a cycle (built vs roadmap)
 
@@ -312,7 +320,7 @@ flowchart LR
   PROPOSE["③ propose: GET /api/drift<br/>read-only · refuses write-back"]:::built
   GOVERN["② hermod: POST /api/reconciliations<br/>signal-only · human-gated saga<br/>(deny-by-default + EURange)"]:::built
   APPLY["② hermod R1: governed OPC-UA write/call<br/>stage→activate · confirm-by-read"]:::built
-  NCMD["① sparkplug NCMD<br/>edge authorization"]:::roadmap
+  NCMD["① sparkplug NCMD<br/>Heimdall edge authz (R2 built)"]:::roadmap
 
   FIELD ==>|observe| DRIFT
   DRIFT ==>|drift signal| PROPOSE
@@ -320,19 +328,21 @@ flowchart LR
   GOVERN ==>|approved| APPLY
   APPLY ==>|governed write| FIELD
 
-  APPLY -. "roadmap: ① edge NCMD authz" .-> NCMD
-  NCMD -. roadmap .-> FIELD
+  APPLY -. "R2 built (default), ① NCMD authz" .-> NCMD
+  NCMD -. "R2 built, not yet in PoV loop" .-> FIELD
 ```
 
 **Caption.** Solid (green) edges and nodes are the **built** two-pillar slice proven by the
 integration PoV; the thick cycle
 **observe → drift signal → reconciliation proposal → approved → governed write → observe** is
-exactly the loop closed by `run-integration-pov-gate.sh` (T1, with T2 human-veto and T3
-trust-boundary). The dashed (amber) segment through **① sparkplug NCMD edge authorization** is
-**roadmap**: not in the built loop today — though authorization is still enforced inside the
-built loop by hermod R1's own deny-by-default policy + EURange validation. The roadmap framing
-(including the ①-NCMD segment) and the cross-project convergence evidence are developed in the
-sections that follow.
+exactly the loop closed by `scripts/run-integration-pov-gate.sh` (T1, with T2 human-veto and T3
+trust-boundary, still running with `HERMOD_APPLY_MODE=direct`). The dashed (amber) segment through
+**① sparkplug NCMD / Heimdall edge authorization** is **built and proven standalone** (R2 is now
+hermod's default apply path and passed `scripts/run-r2-ncmd-gate.sh` on 2026-11-10), and remains
+amber because it is **not yet wired into the closed integration PoV loop** — though authorization is
+still enforced inside that built loop by hermod R1's own deny-by-default policy + EURange
+validation. The remaining roadmap framing (including closing the full loop through ①/Heimdall) and
+the cross-project convergence evidence are developed in the sections that follow.
 
 ## 5. Why they cohere — shared disciplines
 
@@ -487,8 +497,8 @@ load-bearing hops.
 | Hop | Protocol |
 |---|---|
 | edge/bridge → broker → consumers | MQTT + Sparkplug B (publish / subscribe) |
-| hermod ↔ edge — command (built, R1) | OPC-UA direct write/call |
-| hermod ↔ edge — command (roadmap, R2) | MQTT Sparkplug NCMD/DCMD → bridge applies OPC-UA |
+| hermod ↔ edge — command (built, R1, explicit direct) | OPC-UA direct write/call (only when `HERMOD_APPLY_MODE=direct`; bypasses Heimdall) |
+| hermod ↔ edge — command (built, R2, default) | MQTT Sparkplug B NCMD (`opcua.write` / `opcua.call`) → Heimdall authorizes & applies OPC UA (`HERMOD_APPLY_MODE` unset, blank, or `ncmd`) |
 | hermod → consumers (outbound surface ①) | REST · MQTT/Sparkplug · Kafka · webhook |
 | external → hermod (inbound surface ②) | REST (e.g. `POST /api/reconciliations`) |
 | control plane | Git authority → CI generate/deploy → edge; reconciler: live export → Git diff |
@@ -565,7 +575,7 @@ is called out as such. Nothing below claims more than its artifact proves.
 
 | Pillar | Built capability | Proof artifact |
 |---|---|---|
-| **① `sparkplug-governance-lab`** | Fail-closed pre-deploy schema-compatibility gate (`SchemaGate`); OPC-UA→UDT mapping with explicit loss ledger; stateful UNS→Kafka bridge; deny-by-default NCMD authorization projected into edge authorizer + broker ACL + CI lint; runtime schema-drift detection (detect-only); ISA-95 namespace standard; bilingual ADRs. | 142 pure-logic tests in-repo; `SchemaGate` + the per-module suites (see the repo in [§8](#8-repository-map--where-to-go-next)). |
+| **① `sparkplug-governance-lab`** | Fail-closed pre-deploy schema-compatibility gate (`SchemaGate`); OPC-UA→UDT mapping with explicit loss ledger; stateful UNS→Kafka bridge; deny-by-default NCMD authorization projected into edge authorizer + broker ACL + CI lint; runtime schema-drift detection (detect-only); ISA-95 namespace standard; bilingual ADRs. | 205 pure-logic tests in-repo; `SchemaGate` + the per-module suites (see the repo in [§8](#8-repository-map--where-to-go-next)). |
 | **② `hermod`** (this repo) | Durable saga with reverse-order compensation, idempotency, and crash recovery on Temporal; engine-neutral (one IR → Temporal + Conductor) observed in a single F5 console; operator interventions (retry / abort / approve); **R1** governed OPC-UA write/call (two-phase stage→activate, deny-by-default + EURange, confirm-by-read, persisted audit); v0.7 run-state durable persistence. | `./gradlew build` + the objective `scripts/run-*-gate.sh` gate scripts + E2E / crash-recovery harnesses. Capability-to-proof table and module map in [`README.md`](../README.md) and [`docs/architecture.md`](architecture.md). |
 | **③ `resequence-twin-lab`** | Synthetic-data PBS resequencing PoC; multi-objective policy vs static baseline with relative-delta KPIs (multi-seed hard invariants + fix-toggle causality); offline CP-SAT optimality-gap oracle (measurement only); SimPy→Kafka→Eclipse Ditto twin; read-only advisory REST + MCP/RAG agent; `DriftMonitor` (detect→propose→human-approve, **no** write-back); read-only OPC-UA. | The benchmark + invariant suite and the advisory surfaces in-repo (see the repo in [§8](#8-repository-map--where-to-go-next)). |
 | **Integration PoV** (② × ③) | The built two-pillar loop: drift → signal-only reconcile → human-gated govern → governed OPC-UA apply → drift cleared, on a shared Eclipse Milo sim + live Temporal (detailed in [§4.2](#42-the-built-proof-honest)). | [`scripts/run-integration-pov-gate.sh`](../scripts/run-integration-pov-gate.sh) — T1 loop-closure, T2 human-veto, T3 trust-boundary. |
@@ -581,11 +591,12 @@ proven; product/UX/demand deliberately unvalidated) lives in [`README.md`](../RE
 
 These are designed, not delivered. They are named here so the gap is impossible to miss:
 
-- **The full three-pillar loop** — wiring ①'s **Sparkplug NCMD edge authorization into the command
-  path**, so the loop is authorized at the edge as well as inside hermod R1 (the gap stated in
-  [§4.3](#43-honest-gap-built-vs-designed)).
-- **A self-built edge bridge** — Eclipse Milo + Eclipse Tahu, including the Approach-B Sparkplug
-  **NCMD** apply path (today's R1 write is OPC-UA-direct).
+- **The full three-pillar loop** — running the closed loop (observe → drift → proposal → approved →
+  governed write) end to end on hermod's built **R2 Sparkplug NCMD** path through **Heimdall**
+  rather than `HERMOD_APPLY_MODE=direct`, so one gate proves the loop authorized both inside hermod
+  and at the edge (the gap stated in [§4.3](#43-honest-gap-built-vs-designed)).
+- **A self-built edge bridge** — Eclipse Milo + Eclipse Tahu is still not built; hermod's built
+  **R2** Sparkplug **NCMD** apply path uses **Heimdall** (Bifrost's command edge) instead.
 - **A declarative FSM spec layer** — the deploy/rollback state machine defined in Git and executed
   at D4.
 - **Production scale-out** — stateless worker scale-out behind a load balancer and a single-origin
