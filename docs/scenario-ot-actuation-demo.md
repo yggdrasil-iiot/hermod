@@ -111,8 +111,8 @@ applyPLC     (actuate)        PLC 레시피 적용                 [IRREVERSIBLE
 **UI 동작:**
 - **Run 버튼** → `POST /api/workflows/ot-recipe-apply/1.0.0/run`
 - 캔버스의 각 노드가 순서대로 점등됨: `sensorRead` → `recordPlan` → `interlockAck` → `preflight` 모두 **DONE**으로 점등
-- `applyPLC` 노드가 **RUNNING** 상태(황색)로 정지 — 승인 대기 게이트
-- Console 탭의 run-status도 `RUNNING` 표시 (PARKED가 아닌 RUNNING — 파킹은 `interactive` 모드에서 예외가 던져질 때만 발생)
+- `applyPLC` 노드가 **AWAITING_APPROVAL** 상태로 정지 — 승인 대기 게이트
+- Console 탭의 run-status는 `RUNNING` 표시 (PARKED가 아닌 RUNNING — 파킹은 `interactive` 모드에서 예외가 던져질 때만 발생)
 - **Approve 버튼** → `POST /api/runs/{runId}/approve` → 완료: `completed:true`, `target_rows=2`
 
 **실제 노드 상태 (승인 게이트 대기 시점):**
@@ -121,13 +121,13 @@ sensorRead   : DONE
 recordPlan   : DONE
 interlockAck : DONE
 preflight    : DONE
-applyPLC     : RUNNING  ← 운영자 승인 대기
+applyPLC     : AWAITING_APPROVAL  ← 운영자 승인 대기
 ```
 
 **차별점:** PLC 작동 직전에 실제 사람의 판단이 들어간다. 사전 단계가 하나라도 실패했다면 이 게이트에 도달하지 않는다—saga가 자동으로 역순 보상하고 PLC는 건드리지 않는다.
 
 **근거 (A1 — Temporal happy path):**
-- `run-scenario-gate.sh` A1: `applyPLC` RUNNING 감지 → approve → `completed:true`, `target_rows!=0`, `applyPLC` DONE 확인
+- `run-scenario-gate.sh` A1: `applyPLC` AWAITING_APPROVAL(또는 RUNNING) 감지 → approve → `completed:true`, `target_rows!=0`, `applyPLC` DONE 확인
 - v0.3f `run-node-states-gate.sh`: per-node 실행 라이팅 검증
 
 ![실행 → per-node 점등 → 게이트 승인](demo/02-run.gif)
@@ -294,15 +294,15 @@ cd authoring-ui && npm run dev
 
 ### Best-effort live query — retention 이후 빈 응답
 
-보상 타임라인과 노드 상태는 Temporal의 workflow execution에 라이브 쿼리한다. Temporal retention(기본 72시간) 이후 종료된 run에 대해 `queryNodeStates()`는 빈 응답을 반환할 수 있다. 이는 알려진 한계이며 status writeback 영속화는 향후 개선 대상이다.
+보상 타임라인과 노드 상태는 Temporal의 workflow execution에 라이브 쿼리한다. Temporal retention(기본 72시간) 이후 종료된 run에 대해 `queryNodeStates()`는 빈 응답을 반환할 수 있다. v0.7부터는 종료된 run의 최종 상태, 노드 상태, 보상 타임라인을 처음 관측할 때와 주기적인 백그라운드 점검에서 DB에 보관하고, 보관된 run은 이 스냅숏으로 다시 그린다. 따라서 이 빈 응답은 아직 보관되지 않은 run에서만 생길 수 있다.
 
 ### E2E 브라우저 테스트 — v0.5b에서 도입 (한계 해소)
 
 v0.5b 이전의 UI 검증은 `npm run build` (tsc + vite) + `graph.ts` round-trip `npm test` + 게이트 백엔드로만 이루어졌다. 실제 브라우저에서 캔버스를 클릭하는 E2E 테스트는 없었다.
 
-**v0.5b에서 해소:** `authoring-ui/e2e/`에 Playwright E2E 스펙 4개를 추가해 이 내러티브의 운영자 여정을 실 브라우저에서 자동 실행·검증하고 GIF로 기록한다. `scripts/run-e2e.sh`로 구동. 위에 삽입된 GIF 4개가 그 결과물이다.
+**v0.5b에서 해소:** `authoring-ui/e2e/`에 Playwright E2E 스펙을 추가해(v0.5b 4개, 현재 8개) 이 내러티브의 운영자 여정을 실 브라우저에서 자동 실행·검증하고 GIF로 기록한다. `scripts/run-e2e.sh`로 구동. 위에 삽입된 GIF 5개가 그 결과물이다.
 
-**여전히 정직한 한계:** E2E는 로컬/온디맨드 실행이며 CI에 통합되지 않았다. 저작(authoring) 스펙은 블록 노드 배치(synthetic drop)만 커버하며 포트 와이어링·저장(save) 흐름은 포함하지 않는다. 노드 상태 라이팅·보상 타임라인·게이트 승인은 Temporal 경로에서만 검증된다.
+**여전히 정직한 한계:** E2E는 로컬/온디맨드 실행이며 CI에 통합되지 않았다. 저작(authoring) 스펙은 블록 노드 배치(synthetic drop)만 커버하며 포트 와이어링·저장(save) 흐름은 포함하지 않는다. Conductor 경로는 `engine-neutral.spec.ts`가 `preflight` 실패 점등, 보상 타임라인, 게이트 승인까지 검증하지만, Conductor의 노드별 보상 오버레이는 녹화를 위해 기다릴 뿐 검증하지 않는다.
 
 ### fault 훅은 test-only / env-gated
 

@@ -482,8 +482,9 @@ is **narrow & deep, therefore open**: do one thing rigorously, and meet everythi
 standards. Three vendor-neutral surfaces carry all of that contact:
 
 - **① Outbound (emit)** — run-state, node lighting, compensation timeline, and audit/genealogy
-  events flow out to twins, analytics, and dashboards (persistence exists; the open event stream is
-  roadmap).
+  events flow out to twins, analytics, and dashboards. Built as hermod's own Sparkplug B edge node
+  (NBIRTH / NDATA, answers a Rebirth NCMD), opt-in via `HERMOD_EMIT_MODE` and off by default, proved
+  by `scripts/run-outbound-emit-gate.sh`; Kafka and webhook outputs are not built.
 - **② Inbound (triggered)** — external systems start/approve/abort a saga; the built integration
   PoV's `POST /api/reconciliations` is the first **signal-only** instance of this surface.
 - **③ Delegation** — a block calls an external REST/ML/analytics/OPC-UA capability as a *governed
@@ -499,7 +500,7 @@ load-bearing hops.
 | edge/bridge → broker → consumers | MQTT + Sparkplug B (publish / subscribe) |
 | hermod ↔ edge — command (built, R1, explicit direct) | OPC-UA direct write/call (only when `HERMOD_APPLY_MODE=direct`; bypasses Heimdall) |
 | hermod ↔ edge — command (built, R2, default) | MQTT Sparkplug B NCMD (`opcua.write` / `opcua.call`) → Heimdall authorizes & applies OPC UA (`HERMOD_APPLY_MODE` unset, blank, or `ncmd`) |
-| hermod → consumers (outbound surface ①) | REST · MQTT/Sparkplug · Kafka · webhook |
+| hermod → consumers (outbound surface ①) | MQTT Sparkplug B (built, opt-in `HERMOD_EMIT_MODE`) · REST · Kafka · webhook (not built) |
 | external → hermod (inbound surface ②) | REST (e.g. `POST /api/reconciliations`) |
 | control plane | Git authority → CI generate/deploy → edge; reconciler: live export → Git diff |
 
@@ -576,7 +577,7 @@ is called out as such. Nothing below claims more than its artifact proves.
 | Pillar | Built capability | Proof artifact |
 |---|---|---|
 | **① `sparkplug-governance-lab`** | Fail-closed pre-deploy schema-compatibility gate (`SchemaGate`); OPC-UA→UDT mapping with explicit loss ledger; stateful UNS→Kafka bridge; deny-by-default NCMD authorization projected into edge authorizer + broker ACL + CI lint; runtime schema-drift detection (detect-only); ISA-95 namespace standard; bilingual ADRs. | 205 pure-logic tests in-repo; `SchemaGate` + the per-module suites (see the repo in [§8](#8-repository-map--where-to-go-next)). |
-| **② `hermod`** (this repo) | Durable saga with reverse-order compensation, idempotency, and crash recovery on Temporal; engine-neutral (one IR → Temporal + Conductor) observed in a single F5 console; operator interventions (retry / abort / approve); **R1** governed OPC-UA write/call (two-phase stage→activate, deny-by-default + EURange, confirm-by-read, persisted audit); v0.7 run-state durable persistence. | `./gradlew build` + the objective `scripts/run-*-gate.sh` gate scripts + E2E / crash-recovery harnesses. Capability-to-proof table and module map in [`README.md`](../README.md) and [`docs/architecture.md`](architecture.md). |
+| **② `hermod`** (this repo) | Durable saga with reverse-order compensation, idempotency, and crash recovery on Temporal; engine-neutral (one IR → Temporal + Conductor) observed in a single F5 console; operator interventions (retry / abort / approve); **R1** governed OPC-UA write/call (two-phase stage→activate, deny-by-default + EURange, confirm-by-read, persisted audit); v0.7 run-state durable persistence; Git-canonical FSM spec (`model/fsm/`) with deploy / instant-rollback of the active version per unit and state-aware transition governance; opt-in outbound governance-event emit (`HERMOD_EMIT_MODE`). | `./gradlew build` + the objective `scripts/run-*-gate.sh` gate scripts + E2E / crash-recovery harnesses. Capability-to-proof table and module map in [`README.md`](../README.md) and [`docs/architecture.md`](architecture.md). |
 | **③ `resequence-twin-lab`** | Synthetic-data PBS resequencing PoC; multi-objective policy vs static baseline with relative-delta KPIs (multi-seed hard invariants + fix-toggle causality); offline CP-SAT optimality-gap oracle (measurement only); SimPy→Kafka→Eclipse Ditto twin; read-only advisory REST + MCP/RAG agent; `DriftMonitor` (detect→propose→human-approve, **no** write-back); read-only OPC-UA. | The benchmark + invariant suite and the advisory surfaces in-repo (see the repo in [§8](#8-repository-map--where-to-go-next)). |
 | **Integration PoV** (② × ③) | The built two-pillar loop: drift → signal-only reconcile → human-gated govern → governed OPC-UA apply → drift cleared, on a shared Eclipse Milo sim + live Temporal (detailed in [§4.2](#42-the-built-proof-honest)). | [`scripts/run-integration-pov-gate.sh`](../scripts/run-integration-pov-gate.sh) — T1 loop-closure, T2 human-veto, T3 trust-boundary. |
 
@@ -597,8 +598,6 @@ These are designed, not delivered. They are named here so the gap is impossible 
   and at the edge (the gap stated in [§4.3](#43-honest-gap-built-vs-designed)).
 - **A self-built edge bridge** — Eclipse Milo + Eclipse Tahu is still not built; hermod's built
   **R2** Sparkplug **NCMD** apply path uses **Heimdall** (Bifrost's command edge) instead.
-- **A declarative FSM spec layer** — the deploy/rollback state machine defined in Git and executed
-  at D4.
 - **Production scale-out** — stateless worker scale-out behind a load balancer and a single-origin
   gateway/BFF (the UX commitments in [§6.5](#65-ux--single-pane-of-glass) are design, not running
   infrastructure).
