@@ -64,7 +64,7 @@ flowchart LR
 
 ## 3. The keystone — block contract drives derived resilience
 
-Every block ships a declarative `BlockContract` (`core/src/main/kotlin/hermod/core/Contract.kt`)
+Every block ships a declarative `BlockContract` (`core/src/main/kotlin/yggdrasil/hermod/core/Contract.kt`)
 loaded from a YAML manifest. The runtime derives all resilience behaviour generically from these
 fields, with no per-workflow orchestration code. The mapping is:
 
@@ -86,7 +86,7 @@ a `WAIT` task (`ConductorBackend.needsWait` → `taskFor`, type `WAIT`, 24h task
 ## 4. Engine neutrality — compile once, run on two engines (the headline)
 
 The control plane compiles an operator's workflow **once** into an engine-neutral `WorkflowIR`
-(`compiler/src/main/kotlin/hermod/compiler/Ir.kt`, produced by `WorkflowCompiler.compile`), then a
+(`compiler/src/main/kotlin/yggdrasil/hermod/compiler/Ir.kt`, produced by `WorkflowCompiler.compile`), then a
 backend lowers that single IR to a concrete engine. The contract is the carrier: each `IrNode`
 holds the resolved, version-pinned `BlockContract`, so both backends read the same resilience facts.
 
@@ -324,8 +324,8 @@ dependency, so `:core / :registry / :compiler / :dispatch` stay framework-free.
 
 ## 8. Verification strategy
 
-The test suite reports **541 tests, 0 failures** across the 12 Gradle modules via `./gradlew test`
-(opcua 115 · authoring-api 105 · registry 102 · runtime 52 · compiler 47 · conductor-runtime 39 ·
+The test suite reports **548 tests, 0 failures** across the 12 Gradle modules via `./gradlew test`
+(opcua 122 · authoring-api 105 · registry 102 · runtime 52 · compiler 47 · conductor-runtime 39 ·
 delegation 20 · blocks 17 · core 17 · app 15 · dispatch 7 · sdk 5). Outside Gradle, `authoring-ui`
 type-checks clean (`tsc --noEmit`) and runs 42 vitest tests. The disposable de-risking spike is
 excluded from these figures. Engine-touching tests use Testcontainers (real Postgres, Temporal, and
