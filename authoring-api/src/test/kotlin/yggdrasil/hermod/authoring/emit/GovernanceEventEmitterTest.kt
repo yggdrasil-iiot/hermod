@@ -3,7 +3,7 @@ package yggdrasil.hermod.authoring.emit
 import yggdrasil.hermod.opcua.OpcuaDbConnectionOverride
 import yggdrasil.hermod.opcua.emit.GovernanceEvent
 import yggdrasil.hermod.opcua.emit.GovernedNode
-import yggdrasil.hermod.registry.EmittedEventStore
+import yggdrasil.hermod.registry.GovernanceEventLedger
 import yggdrasil.hermod.registry.RunStore
 import yggdrasil.hermod.runtime.CompensationEvent
 import yggdrasil.hermod.runtime.EnginePort
@@ -24,23 +24,28 @@ class GovernanceEventEmitterTest {
 
     // ---- fakes ----
 
-    /** In-memory write-once claim set (no DB). Mirrors [EmittedEventStore.unpublished]'s filter. */
-    private class FakeEmittedLog : EmittedEventStore({ error("no db in unit test") }) {
-        private class Claim(val at: Long, val json: String?, var publishedAt: Long? = null)
-        private val claims = LinkedHashMap<Pair<String, String>, Claim>()
-        override fun tryClaim(runId: String, eventType: String, atMillis: Long, eventJson: String?): Boolean =
-            if ((runId to eventType) in claims) false else { claims[runId to eventType] = Claim(atMillis, eventJson); true }
-        override fun claimed(runId: String, eventType: String): Boolean =
-            (runId to eventType) in claims
-        override fun markPublished(runId: String, eventType: String, atMillis: Long) {
-            claims[runId to eventType]?.publishedAt = atMillis
+    /** In-memory [GovernanceEventLedger] (no DB): same slot rule (D6), gapless positions, same unpublished filter. */
+    private class FakeLedger : GovernanceEventLedger({ error("no db in unit test") }) {
+        val rows = mutableListOf<Stored>()
+        override fun append(slot: Slot, eventType: String, occurredAt: Long, render: (String, Long) -> String): Stored? {
+            val terminal = isTerminal(eventType)
+            if (has(slot.executionInstanceId, terminal)) return null
+            val id = "evt-${rows.size + 1}"; val pos = rows.size + 1L
+            return Stored(id, slot.scope, pos, slot.executionInstanceId, slot.runId, slot.runGeneration, eventType,
+                if (terminal) 2 else 1, occurredAt, render(id, pos), null).also { rows += it }
         }
-        override fun unpublished(limit: Int): List<Pending> = claims.entries
-            .filter { (k, c) -> c.publishedAt == null && c.json != null &&
-                !(k.second == "RECONCILING" && (claimed(k.first, "CONFIRMED") || claimed(k.first, "RECON_FAILED"))) }
-            .sortedBy { it.value.at }.take(limit)
-            .map { (k, c) -> Pending(k.first, k.second, c.json!!) }
-        fun published(runId: String, eventType: String) = claims[runId to eventType]?.publishedAt != null
+        override fun has(executionInstanceId: String, terminal: Boolean) =
+            rows.any { it.executionInstanceId == executionInstanceId && isTerminal(it.eventType) == terminal }
+        override fun markPublished(eventId: String, atMillis: Long) {
+            val i = rows.indexOfFirst { it.eventId == eventId }; rows[i] = rows[i].copy(publishedAt = atMillis)
+        }
+        override fun unpublished(limit: Int) = rows
+            .filter { it.publishedAt == null && !(it.eventType == "RECONCILING" && has(it.executionInstanceId, true)) }
+            .sortedBy { it.position }.take(limit)
+        fun stored(runId: String, type: String) = rows.single { it.runId == runId && it.eventType == type }
+        fun published(runId: String, type: String) = rows.any { it.runId == runId && it.eventType == type && it.publishedAt != null }
+        /** Test helper: a terminal event already stored for the run's instance. */
+        fun claim(runId: String, type: String) = append(slotOf(runId), type, 1L) { _, _ -> "{}" }
     }
 
     /** Captures the GovernanceEvents the emitter hands to publishNdata; [online] false = broker unreachable. */
@@ -71,8 +76,15 @@ class GovernanceEventEmitterTest {
         private fun nope(): Nothing = throw UnsupportedOperationException()
     }
 
-    private fun row(engine: String = "temporal") =
-        RunStore.Row("wf-1", "ot-recipe-stage-activate", "1", "{}", 0L, engine)
+    private fun row(engine: String = "temporal", runId: String = "wf-1", instance: String? = "inst-$runId") =
+        RunStore.Row(runId, "ot-recipe-stage-activate", "1", "{}", 0L, engine, executionInstanceId = instance)
+
+    companion object {
+        fun slotOf(runId: String) = GovernanceEventLedger.Slot("inst-$runId", "line-1", runId, 7L)
+        val slotOfRow: (RunStore.Row) -> GovernanceEventLedger.Slot = { r ->
+            GovernanceEventLedger.Slot(r.executionInstanceId ?: "legacy:${r.runId}", "line-1", r.runId, 7L)
+        }
+    }
 
     private val staged = listOf(GovernedNode("recipe.rpmSetpoint", 1400.0, "STAGED", "ns=2;s=Recipe/Rpm"))
     private fun audit(runId: String) =
@@ -80,13 +92,13 @@ class GovernanceEventEmitterTest {
 
     private fun noDefRef(runId: String): String? = null
 
-    private fun emitter(session: SparkplugEdgeSession, log: EmittedEventStore, now: Long = 1000L) =
-        GovernanceEventEmitter(session, log, { staged }, ::audit, { now }, ::noDefRef)
+    private fun emitter(session: SparkplugEdgeSession, log: GovernanceEventLedger, now: Long = 1000L) =
+        GovernanceEventEmitter(session, log, slotOfRow, { staged }, ::audit, { now }, ::noDefRef)
 
     // ---- tests ----
 
     @Test fun `terminal COMPLETED emits CONFIRMED once then dedups`() {
-        val s = CapturingSession(); val log = FakeEmittedLog()
+        val s = CapturingSession(); val log = FakeLedger()
         val e = emitter(s, log)
         val port = FakePort("COMPLETED")
         e.observe("wf-1", row(), port)
@@ -97,7 +109,7 @@ class GovernanceEventEmitterTest {
     }
 
     @Test fun `in-flight non-terminal emits RECONCILING with STAGED nodes`() {
-        val s = CapturingSession(); val log = FakeEmittedLog()
+        val s = CapturingSession(); val log = FakeLedger()
         // stage DONE + activate still RUNNING = reconciliation underway (field staged, not yet terminal)
         emitter(s, log).observe("wf-1", row(), FakePort("RUNNING", mapOf("stage" to "DONE", "activate" to "RUNNING")))
         assertEquals(1, s.events.size)
@@ -107,7 +119,7 @@ class GovernanceEventEmitterTest {
     }
 
     @Test fun `a run parked at the human gate (AWAITING_APPROVAL) is still in-flight and emits RECONCILING`() {
-        val s = CapturingSession(); val log = FakeEmittedLog()
+        val s = CapturingSession(); val log = FakeLedger()
         // B1: the gate node is the last non-terminal node in AWAITING_APPROVAL — must count as in-flight so
         // RECONCILING is not suppressed for the whole (human-paced) parked window.
         emitter(s, log).observe("wf-1", row(), FakePort("RUNNING", mapOf("stage" to "DONE", "activate" to "AWAITING_APPROVAL")))
@@ -116,25 +128,25 @@ class GovernanceEventEmitterTest {
     }
 
     @Test fun `not-yet-staged run (no node DONE) does not emit RECONCILING`() {
-        val s = CapturingSession(); val log = FakeEmittedLog()
+        val s = CapturingSession(); val log = FakeLedger()
         // nothing finished yet → not "in-flight" → no premature RECONCILING
         emitter(s, log).observe("wf-1", row(), FakePort("RUNNING", mapOf("stage" to "RUNNING", "activate" to "PENDING")))
         assertTrue(s.events.isEmpty())
     }
 
     @Test fun `ordering guard - RECONCILING not emitted once a terminal was claimed`() {
-        val s = CapturingSession(); val log = FakeEmittedLog()
+        val s = CapturingSession(); val log = FakeLedger()
         // terminal already emitted for this run
-        log.tryClaim("wf-1", "CONFIRMED", 1L)
+        log.claim("wf-1", "CONFIRMED")
         emitter(s, log).observe("wf-1", row(), FakePort("RUNNING", mapOf("stage" to "DONE", "activate" to "RUNNING")))
         assertTrue(s.events.isEmpty())   // no out-of-order RECONCILING after terminal
     }
 
     @Test fun `terminal falls back to canonical setpoints when run-keyed audit is empty`() {
-        val s = CapturingSession(); val log = FakeEmittedLog()
+        val s = CapturingSession(); val log = FakeLedger()
         // summarize returns empty (R1 audit not run-keyed) -> emitter uses staged canonical nodes,
         // re-tagged with the terminal outcome so the event still carries the governed node key.
-        val e = GovernanceEventEmitter(s, log, { staged }, { emptyList() }, { 1000L }, ::noDefRef)
+        val e = GovernanceEventEmitter(s, log, slotOfRow, { staged }, { emptyList() }, { 1000L }, ::noDefRef)
         e.observe("wf-1", row(), FakePort("COMPLETED"))
         val node = s.events.single().nodes.single()
         assertEquals("recipe.rpmSetpoint", node.logicalKey)   // twin can correlate the finding
@@ -143,7 +155,7 @@ class GovernanceEventEmitterTest {
     }
 
     @Test fun `compensated terminal emits RECON_FAILED`() {
-        val s = CapturingSession(); val log = FakeEmittedLog()
+        val s = CapturingSession(); val log = FakeLedger()
         val comp = listOf(CompensationEvent(0, "stage", "opcua.write", "1", "RESTORED", 5L))
         emitter(s, log).observe("wf-1", row(), FakePort("COMPLETED", timeline = comp))
         assertEquals("RECON_FAILED", s.events.single().type)
@@ -151,15 +163,15 @@ class GovernanceEventEmitterTest {
     }
 
     @Test fun `failed terminal status emits RECON_FAILED`() {
-        val s = CapturingSession(); val log = FakeEmittedLog()
+        val s = CapturingSession(); val log = FakeLedger()
         emitter(s, log).observe("wf-1", row(), FakePort("FAILED"))
         assertEquals("RECON_FAILED", s.events.single().type)
     }
 
     @Test fun `events carry the run's version reference from the provenance lookup`() {
-        val s = CapturingSession(); val log = FakeEmittedLog()
+        val s = CapturingSession(); val log = FakeLedger()
         val sha = "d".repeat(40)
-        val e = GovernanceEventEmitter(s, log, { staged }, ::audit, { 1000L }, { runId -> if (runId == "wf-1") sha else null })
+        val e = GovernanceEventEmitter(s, log, slotOfRow, { staged }, ::audit, { 1000L }, { runId -> if (runId == "wf-1") sha else null })
         e.observe("wf-1", row(), FakePort("RUNNING", mapOf("stage" to "DONE", "activate" to "RUNNING")))
         e.observe("wf-1", row(), FakePort("COMPLETED"))
         assertEquals(listOf("RECONCILING", "CONFIRMED"), s.events.map { it.type })
@@ -167,8 +179,8 @@ class GovernanceEventEmitterTest {
     }
 
     @Test fun `publish throwing does not escape observe (fail-open)`() {
-        val log = FakeEmittedLog()
-        val e = GovernanceEventEmitter(ThrowingSession(), log, { staged }, ::audit, { 1L }, ::noDefRef)
+        val log = FakeLedger()
+        val e = GovernanceEventEmitter(ThrowingSession(), log, slotOfRow, { staged }, ::audit, { 1L }, ::noDefRef)
         assertDoesNotThrow { e.observe("wf-1", row(), FakePort("COMPLETED")) }
     }
 
@@ -178,8 +190,8 @@ class GovernanceEventEmitterTest {
         throw java.sql.SQLException("relation \"reconciliation_provenance\" does not exist")
 
     @Test fun `provenance lookup failure still publishes RECONCILING without defRef`() {
-        val s = CapturingSession(); val log = FakeEmittedLog()
-        val e = GovernanceEventEmitter(s, log, { staged }, ::audit, { 1000L }, ::provenanceDown)
+        val s = CapturingSession(); val log = FakeLedger()
+        val e = GovernanceEventEmitter(s, log, slotOfRow, { staged }, ::audit, { 1000L }, ::provenanceDown)
         e.observe("wf-1", row(), FakePort("RUNNING", mapOf("stage" to "DONE", "activate" to "RUNNING")))
         val ev = s.events.single()
         assertEquals("RECONCILING", ev.type)
@@ -187,8 +199,8 @@ class GovernanceEventEmitterTest {
     }
 
     @Test fun `provenance lookup failure still publishes the terminal event without defRef`() {
-        val s = CapturingSession(); val log = FakeEmittedLog()
-        val e = GovernanceEventEmitter(s, log, { staged }, ::audit, { 1000L }, ::provenanceDown)
+        val s = CapturingSession(); val log = FakeLedger()
+        val e = GovernanceEventEmitter(s, log, slotOfRow, { staged }, ::audit, { 1000L }, ::provenanceDown)
         e.observe("wf-1", row(), FakePort("COMPLETED"))
         val ev = s.events.single()
         assertEquals("CONFIRMED", ev.type)
@@ -199,9 +211,9 @@ class GovernanceEventEmitterTest {
     // ---- redelivery: a claim is not a publish ----
 
     @Test fun `an event decided while the broker is unreachable is sent by the next flush with its own timestamp`() {
-        val s = CapturingSession(online = false); val log = FakeEmittedLog()
+        val s = CapturingSession(online = false); val log = FakeLedger()
         var clock = 1000L
-        val e = GovernanceEventEmitter(s, log, { staged }, ::audit, { clock }, ::noDefRef)
+        val e = GovernanceEventEmitter(s, log, slotOfRow, { staged }, ::audit, { clock }, ::noDefRef)
         e.observe("wf-1", row(), FakePort("COMPLETED"))
         e.observe("wf-1", row(), FakePort("COMPLETED"))       // a later observe does not re-decide it
         assertTrue(s.events.isEmpty()); assertFalse(log.published("wf-1", "CONFIRMED"))
@@ -217,7 +229,7 @@ class GovernanceEventEmitterTest {
     }
 
     @Test fun `an event sent on the first try is not sent again by a flush`() {
-        val s = CapturingSession(); val log = FakeEmittedLog()
+        val s = CapturingSession(); val log = FakeLedger()
         val e = emitter(s, log)
         e.observe("wf-1", row(), FakePort("COMPLETED"))
         e.flushPending()
@@ -226,19 +238,19 @@ class GovernanceEventEmitterTest {
     }
 
     @Test fun `a flush sends pending events oldest first`() {
-        val s = CapturingSession(online = false); val log = FakeEmittedLog()
+        val s = CapturingSession(online = false); val log = FakeLedger()
         var clock = 1000L
-        val e = GovernanceEventEmitter(s, log, { staged }, ::audit, { clock }, ::noDefRef)
-        e.observe("wf-a", row(), FakePort("COMPLETED"))
+        val e = GovernanceEventEmitter(s, log, slotOfRow, { staged }, ::audit, { clock }, ::noDefRef)
+        e.observe("wf-a", row(runId = "wf-a"), FakePort("COMPLETED"))
         clock = 2000L
-        e.observe("wf-b", row(), FakePort("FAILED"))
+        e.observe("wf-b", row(runId = "wf-b"), FakePort("FAILED"))
         s.online = true
         e.flushPending()
         assertEquals(listOf("wf-a" to 1000L, "wf-b" to 2000L), s.events.map { it.runId to it.atMillis })
     }
 
     @Test fun `a RECONCILING left unsent is dropped once the run reached a terminal`() {
-        val s = CapturingSession(online = false); val log = FakeEmittedLog()
+        val s = CapturingSession(online = false); val log = FakeLedger()
         val e = emitter(s, log)
         e.observe("wf-1", row(), FakePort("RUNNING", mapOf("stage" to "DONE", "activate" to "RUNNING")))
         e.observe("wf-1", row(), FakePort("COMPLETED"))
@@ -248,11 +260,64 @@ class GovernanceEventEmitterTest {
     }
 
     @Test fun `a flush that fails is fail-open`() {
-        val log = FakeEmittedLog()
-        GovernanceEventEmitter(CapturingSession(online = false), log, { staged }, ::audit, { 1L }, ::noDefRef)
+        val log = FakeLedger()
+        GovernanceEventEmitter(CapturingSession(online = false), log, slotOfRow, { staged }, ::audit, { 1L }, ::noDefRef)
             .observe("wf-1", row(), FakePort("COMPLETED"))
-        val e = GovernanceEventEmitter(ThrowingSession(), log, { staged }, ::audit, { 1L }, ::noDefRef)
+        val e = GovernanceEventEmitter(ThrowingSession(), log, slotOfRow, { staged }, ::audit, { 1L }, ::noDefRef)
         assertDoesNotThrow { e.flushPending() }
         assertFalse(log.published("wf-1", "CONFIRMED"))
+    }
+
+    // ---- R01: events belong to an execution instance (D6, D8) ----
+
+    @Test fun `stored events carry the ledger's id, position, instance, generation and schemaVersion 2`() {
+        val s = CapturingSession(); val log = FakeLedger()
+        val e = emitter(s, log)
+        e.observe("wf-1", row(), FakePort("RUNNING", mapOf("stage" to "DONE", "activate" to "RUNNING")))
+        e.observe("wf-1", row(), FakePort("COMPLETED"))
+        val (rec, conf) = s.events
+        assertEquals(listOf(1L, 2L), listOf(rec.position, conf.position))
+        assertEquals(listOf(1, 2), listOf(rec.eventSequence, conf.eventSequence))
+        assertEquals(listOf("evt-1", "evt-2"), listOf(rec.eventId, conf.eventId))
+        for (ev in s.events) {
+            assertEquals(2, ev.schemaVersion); assertEquals("line-1", ev.stream)
+            assertEquals("inst-wf-1", ev.executionInstanceId); assertEquals(7L, ev.runGeneration)
+        }
+    }
+
+    @Test fun `a resend keeps the eventId and position it was stored with`() {
+        val s = CapturingSession(online = false); val log = FakeLedger()
+        val e = emitter(s, log)
+        e.observe("wf-1", row(), FakePort("COMPLETED"))
+        s.online = true
+        e.flushPending()
+        val stored = log.stored("wf-1", "CONFIRMED")
+        assertEquals(stored.eventId, s.events.single().eventId)
+        assertEquals(stored.position, s.events.single().position)
+    }
+
+    @Test fun `a full re-run under the same runId is a new instance and gets its own terminal event`() {
+        val s = CapturingSession(); val log = FakeLedger()
+        val e = emitter(s, log)
+        val comp = listOf(CompensationEvent(0, "stage", "opcua.write", "1", "RESTORED", 5L))
+        e.observe("wf-1", row(instance = "inst-a"), FakePort("COMPLETED", timeline = comp))
+        e.observe("wf-1", row(instance = "inst-b"), FakePort("COMPLETED"))
+        e.observe("wf-1", row(instance = "inst-a"), FakePort("COMPLETED"))     // A observed again: nothing new
+        assertEquals(listOf("RECON_FAILED" to "inst-a", "CONFIRMED" to "inst-b"), s.events.map { it.type to it.executionInstanceId })
+        assertEquals(listOf("COMPENSATED", "NONE"), s.events.map { it.compOutcome })
+    }
+
+    @Test fun `a terminal of the other kind is never stored for an instance that already has one`() {
+        val s = CapturingSession(); val log = FakeLedger()
+        val e = emitter(s, log)
+        e.observe("wf-1", row(), FakePort("FAILED"))
+        e.observe("wf-1", row(), FakePort("COMPLETED"))
+        assertEquals(listOf("RECON_FAILED"), s.events.map { it.type })
+    }
+
+    @Test fun `a run started before R01 uses its legacy instance id`() {
+        val s = CapturingSession(); val log = FakeLedger()
+        emitter(s, log).observe("wf-1", row(instance = null), FakePort("COMPLETED"))
+        assertEquals("legacy:wf-1", s.events.single().executionInstanceId)
     }
 }
