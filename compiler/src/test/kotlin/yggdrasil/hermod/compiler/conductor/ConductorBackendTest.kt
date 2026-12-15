@@ -243,4 +243,15 @@ class ConductorBackendTest {
         ]}"""
         assertFailsWith<IllegalArgumentException> { ConductorBackend.validate(dup) }
     }
+
+    // R02 C3: a held apply task answers IN_PROGRESS; its overall timeout must only alert (Conductor 3.15 TIMED_OUT
+    // a held task under TIME_OUT_WF, which failed the workflow into compensation).
+    @Test fun `apply blocks get an ALERT_ONLY timeout policy, others keep TIME_OUT_WF`() {
+        val ir = WorkflowIR("demo", listOf(node("s0","db.read"), node("s1","opcua.write", wire=IrSource.NodeOutput("s0","rows"))))
+        val defs: List<ConductorTaskDef> = mapper.readValue(ConductorBackend.emitTaskDefs(ir))
+        val byName = defs.associateBy { it.name }
+        assertEquals("ALERT_ONLY", byName["opcua.write"]!!.timeoutPolicy)
+        assertEquals("TIME_OUT_WF", byName["db.read"]!!.timeoutPolicy)
+        assertEquals("TIME_OUT_WF", byName["compensate"]!!.timeoutPolicy)
+    }
 }

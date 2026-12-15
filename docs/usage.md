@@ -262,6 +262,7 @@ The keys below configure the OT adapters, governance features, delegation, and L
 | `HERMOD_SPB_EDGE` | Sparkplug edge node id the NCMDs are sent to (Heimdall's command edge). Default `recipe-edge-cmd`, Heimdall's own default. It must equal the edge Heimdall runs as (its `SPB_EDGE`), or Heimdall never receives the NCMDs and they time out; and Heimdall's policy rules must target that edge, or Heimdall denies every command (deny-by-default). The policy fixture shipped in bifrost (`heimdall/registry/policy.json`) targets `recipe-edge`, so the NCMD gate uses `recipe-edge`. Same readers as `HERMOD_MQTT_URL`. |
 | `HERMOD_COMMAND_PRINCIPAL` | Principal name sent as the `sub` property when hermod signs `opcua.write` and `opcua.call` NCMDs so Heimdall accepts them with `REQUIRE_SIGNED_COMMAND` on; must be registered with the public key in Heimdall's trust anchor `identity/authorized-keys.jsonl`. Pair with `HERMOD_COMMAND_KEY_FILE`: set both or neither (setting only one stops the worker at start with an error). Without them, NCMDs are unsigned and a Heimdall that requires signed commands refuses every write and call with `command.unsigned`. Reads (QUERY topic) are never signed; Heimdall does not authorize them. Same readers as `HERMOD_MQTT_URL` on the NCMD path. |
 | `HERMOD_COMMAND_KEY_FILE` | Path to a file holding the base64 PKCS#8 Ed25519 private key (the format Bifrost's tools write), paired with `HERMOD_COMMAND_PRINCIPAL` to sign `opcua.write` and `opcua.call` NCMDs. Set both or neither; setting only one stops the worker at start with an error. Same readers as `HERMOD_MQTT_URL` on the NCMD path. |
+| `HERMOD_REQUIRE_SIGNED_COMMANDS` | Set to `true` or `1` to select the signed-command profile. On the NCMD path, the worker and the Conductor worker then stop at start, before any MQTT connection, when `HERMOD_COMMAND_PRINCIPAL` and `HERMOD_COMMAND_KEY_FILE` are not set. Default: unset (unsigned commands allowed). At start the workers print the NCMD target topic and whether commands are signed, without the key or its path. Example profiles are in `examples/profiles/`: `ncmd-signed.env.example`, `ncmd-unsigned.env.example`, `direct.env.example`. |
 
 **Governance emit, reconciliation and drift auto-correct** (all read by the control plane)
 
@@ -336,6 +337,26 @@ curl -X POST http://127.0.0.1:18090/api/workflows/diamond/1.0.0/run -H 'Content-
 ```
 
 Contract: [contracts/r01-execution-instance.md](contracts/r01-execution-instance.md).
+
+### Unconfirmed commands
+
+On the NCMD path, every `opcua.write` row and every `opcua.call` is stored as a command attempt before the NCMD is published. Each attempt is keyed by execution instance, step, business request (the logical node, or `activate` for the call), and attempt number, with a fresh `cmdId` each time. Each attempt ends `APPLIED` (the bridge answered success), `REFUSED` (the bridge refused it, or it could not be published), or `UNCONFIRMED` (it was published and no answer came before the deadline, or the process stopped while waiting). `command_audit` rows carry `cmd_id` and include the `UNCONFIRMED` outcome. The direct OPC UA path does not track attempts.
+
+An `UNCONFIRMED` attempt holds its step: the step does not complete, does not send the command again, and nothing is compensated. On Temporal, the node state is `HELD` and the step is tried again every 30 seconds (`WorkflowInput.commandHoldPollMs`). On Conductor, the task stays `IN_PROGRESS` and Conductor hands it back after a short callback; the `opcua.write` and `opcua.call` task definitions use the `ALERT_ONLY` timeout policy so a held task is not timed out. An abort does not end a hold.
+
+Running a held step again sends nothing while the attempt has no resolution. A `REFUSED` attempt or one resolved `NOT_APPLIED` lets the step send a new attempt. An attempt already `APPLIED`, or resolved `APPLIED`, is not sent again. A step that runs again reuses the value it read before its first attempt as the compensation prior. A response that arrives after its wait ended is stored as a late response for that `cmdId`; it is evidence and does not settle the attempt.
+
+The operator resolves an attempt through the control plane. Evidence order is the device state read back, then a late response, then the Bifrost command ledger read by an operator; Hermod does not read the Bifrost ledger.
+
+- `GET /api/commands/unconfirmed`: lists open attempts.
+- `GET /api/commands/{cmdId}`: shows one attempt with its late responses and resolution.
+- `POST /api/commands/{cmdId}/resolution`: accepts `{"resolvedBy","outcome","evidence","note"}` where `outcome` is `APPLIED` or `NOT_APPLIED`. Answers `400` for a missing field or another outcome, `404` for an unknown `cmdId`, and `409` when the attempt is not `UNCONFIRMED` or is already resolved.
+
+```bash
+curl -X POST http://127.0.0.1:18090/api/commands/<cmdId>/resolution -H 'Content-Type: application/json' -d '{"resolvedBy":"operator-1","outcome":"APPLIED","evidence":"read-back 1500.0","note":""}'
+```
+
+Contract: [contracts/r02-command-tracking.md](contracts/r02-command-tracking.md).
 
 ### Where things live
 

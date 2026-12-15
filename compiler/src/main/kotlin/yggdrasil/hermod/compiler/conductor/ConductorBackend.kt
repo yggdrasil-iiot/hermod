@@ -132,6 +132,13 @@ object ConductorBackend {
         return mapper.writeValueAsString(wf)
     }
 
+    /**
+     * Blocks that hold a step on an unconfirmed command (R02 C3) by answering IN_PROGRESS. Their task's overall
+     * timeout only alerts: with TIME_OUT_WF a held task is TIMED_OUT and the workflow fails into compensation
+     * (seen on Conductor 3.15). responseTimeoutSeconds still reschedules the task if its worker stops answering.
+     */
+    val HOLDABLE_BLOCKS = setOf("opcua.write", "opcua.call")
+
     fun emitTaskDefs(ir: WorkflowIR): String {
         // WAIT-type tasks (human gate / IRREVERSIBLE) do not have a worker — their Conductor timeout
         // is the window for a human to approve or reject. Use 86400s (24h) so the gate is not
@@ -149,7 +156,8 @@ object ConductorBackend {
                 "taskdef conflict for blockId '$id': nodes ${nodes.map { it.nodeId }} disagree on (retryCount,timeoutSeconds,needsWait)=$dims"
             }
             val c = nodes.first().contract
-            ConductorTaskDef(name = id, retryCount = c.retry.maxAttempts, timeoutSeconds = timeoutSec(c))
+            ConductorTaskDef(name = id, retryCount = c.retry.maxAttempts, timeoutSeconds = timeoutSec(c),
+                timeoutPolicy = if (id in HOLDABLE_BLOCKS) "ALERT_ONLY" else "TIME_OUT_WF")
         }
         val compensate = ConductorTaskDef(name = "compensate", retryCount = 0, timeoutSeconds = 30)
         val all = (forward + compensate).sortedBy { it.name }   // deterministic

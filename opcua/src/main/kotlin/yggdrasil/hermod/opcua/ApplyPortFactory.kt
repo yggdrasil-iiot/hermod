@@ -1,5 +1,6 @@
 package yggdrasil.hermod.opcua
 
+import yggdrasil.hermod.opcua.ncmd.CommandSigner
 import yggdrasil.hermod.opcua.ncmd.SparkplugNcmdApplyPort
 import yggdrasil.hermod.sdk.ApplyPort
 
@@ -13,6 +14,8 @@ import yggdrasil.hermod.sdk.ApplyPort
  */
 object ApplyPortFactory {
     const val ENV = "HERMOD_APPLY_MODE"
+    /** `true`/`1`: the signed-command profile. The worker stops at start when no command signer is configured. */
+    const val REQUIRE_SIGNED_ENV = "HERMOD_REQUIRE_SIGNED_COMMANDS"
 
     enum class Mode { DIRECT, NCMD }
 
@@ -35,7 +38,25 @@ object ApplyPortFactory {
     fun announce(who: String): Mode {
         val m = mode()
         if (m == Mode.DIRECT) System.err.println(banner(who, m)) else println(banner(who, m))
+        if (m == Mode.NCMD) println(diagnoseNcmd(who))
         return m
+    }
+
+    /**
+     * H1-01: checks the NCMD command settings before any MQTT connection. Half a signer configuration always stops
+     * the worker ([CommandSigner.fromEnv]); a missing signer stops it only under [REQUIRE_SIGNED_ENV]. Returns a
+     * line naming the command target and signing state, without the key or its path.
+     */
+    fun diagnoseNcmd(who: String, getenv: (String) -> String? = System::getenv): String {
+        val signer = CommandSigner.fromEnv(getenv)
+        val required = getenv(REQUIRE_SIGNED_ENV)?.trim()?.lowercase() in setOf("true", "1")
+        check(!required || signer != null) {
+            "$REQUIRE_SIGNED_ENV is set but ${CommandSigner.PRINCIPAL_ENV} and ${CommandSigner.KEY_FILE_ENV} are not"
+        }
+        val group = getenv("HERMOD_SPB_GROUP") ?: "Bifrost:Line1"
+        val edge = getenv("HERMOD_SPB_EDGE") ?: "recipe-edge-cmd"
+        val signing = if (signer == null) "unsigned" else "signed as ${signer.principal}"
+        return "[$who] ncmd target spBv1.0/$group/NCMD/$edge, commands $signing" + if (required) " (required)" else ""
     }
 
     fun default(): ApplyPort = when (mode()) {

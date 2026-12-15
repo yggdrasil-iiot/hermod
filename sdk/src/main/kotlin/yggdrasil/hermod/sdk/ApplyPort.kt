@@ -3,8 +3,39 @@ package yggdrasil.hermod.sdk
 /** Result of reading one OPC-UA node: its value (string-encoded) + whether the StatusCode was Good. */
 data class ReadResult(val value: String?, val good: Boolean)
 
-/** Outcome of a write or call (incl. its confirm-by-read). `ok=false` means NOT confirmed. */
-data class ApplyOutcome(val ok: Boolean, val detail: String)
+/**
+ * How a command attempt ended (R02 C2, `docs/contracts/r02-command-tracking.md`).
+ *  - [APPLIED]: the device or bridge confirmed it.
+ *  - [REFUSED]: it was refused, or it failed before it was sent.
+ *  - [UNCONFIRMED]: it was sent and no answer came before the deadline, or the process restarted while
+ *    waiting. The step holds: no resend, no compensation, not done, until an operator records a resolution.
+ */
+enum class ApplyState { APPLIED, REFUSED, UNCONFIRMED }
+
+/**
+ * Outcome of a write or call (incl. its confirm-by-read). `ok=false` means NOT confirmed.
+ *
+ * [state] and [cmdId] were added by R02 C8 with defaults, so existing callers and plugins compile unchanged:
+ * `ok=true` maps to [ApplyState.APPLIED] and `ok=false` to [ApplyState.REFUSED]. Only the Sparkplug NCMD path
+ * produces [ApplyState.UNCONFIRMED].
+ */
+data class ApplyOutcome(
+    val ok: Boolean,
+    val detail: String,
+    val state: ApplyState = if (ok) ApplyState.APPLIED else ApplyState.REFUSED,
+    val cmdId: String? = null,
+) {
+    init {
+        require(ok == (state == ApplyState.APPLIED)) { "ok=$ok contradicts state=$state" }
+    }
+}
+
+/**
+ * Thrown by an apply block when a command attempt is [ApplyState.UNCONFIRMED] (R02 C3). Each engine holds the
+ * step on it instead of failing: the step neither completes, retries a send, nor compensates until a resolution
+ * exists. Re-running the step afterwards finds the stored attempt and its resolution and sends nothing again.
+ */
+class CommandUnconfirmed(val cmdId: String, message: String) : RuntimeException(message)
 
 /**
  * How the equipment clears the activate done-bit so the next command sees a fresh rising edge.

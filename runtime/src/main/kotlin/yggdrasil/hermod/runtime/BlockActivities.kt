@@ -30,6 +30,9 @@ class BlockActivitiesImpl(registry: Registry = RuntimeAssembly.registry) : Block
             handlers.get(blockId, version).forward(input)
         } catch (e: PermanentBlockFailure) {
             throw ApplicationFailure.newNonRetryableFailure(e.message ?: "permanent", "PermanentBlockFailure")
+        } catch (e: CommandUnconfirmed) {
+            // R02 C3: not retried by the activity; the workflow holds the step (SagaWorkflowImpl.isHeld).
+            throw ApplicationFailure.newNonRetryableFailure(e.message ?: "unconfirmed", UNCONFIRMED_TYPE, e.cmdId)
         }
 
     /** test-only: is a fault armed for this (block_id, phase)? Own short-lived JDBC connection over the HERMOD_DB_* env. */
@@ -54,3 +57,6 @@ class BlockActivitiesImpl(registry: Registry = RuntimeAssembly.registry) : Block
             throw ApplicationFailure.newNonRetryableFailure(e.message ?: "permanent", "PermanentBlockFailure")
         }
 }
+
+/** ApplicationFailure type of a step held on an unconfirmed command (R02 C3). */
+const val UNCONFIRMED_TYPE = "CommandUnconfirmed"

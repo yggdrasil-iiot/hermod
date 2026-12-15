@@ -36,8 +36,9 @@ CREATE TABLE IF NOT EXISTS command_audit (
   value        text,
   allowed      boolean NOT NULL,
   rule_id      text,
-  outcome      text   NOT NULL,   -- WRITTEN|CONFIRMED|DENIED|EURANGE_REJECT|FAILED|RESTORED
-  at_millis    bigint NOT NULL
+  outcome      text   NOT NULL,   -- WRITTEN|CONFIRMED|DENIED|EURANGE_REJECT|FAILED|RESTORED|UNCONFIRMED
+  at_millis    bigint NOT NULL,
+  cmd_id       text              -- R02: the NCMD attempt's cmdId (null on the direct path); command_attempt holds the attempt
 );
 -- R2 delegation seam: persisted audit trail for governed external-scoring delegation calls.
 CREATE TABLE IF NOT EXISTS delegation_audit (
