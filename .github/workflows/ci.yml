@@ -1,0 +1,59 @@
+# Unit and contract tests on every PR. The Conductor integration tests start their own
+# containers through Testcontainers; the audit tests that read HERMOD_DB_URL use the Postgres
+# service below (same port and credentials as docker-compose.yml). The scripts/run-*-gate.sh
+# gates are not run here: they need a sibling bifrost checkout, a broker and process control
+# that is Windows-only today. The last step prints how many tests were skipped, because a
+# skipped test is not a passing one.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: gradle test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: hermod
+          POSTGRES_PASSWORD: hermod
+          POSTGRES_DB: hermod
+        ports: ["15432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U hermod"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: temurin
+          cache: gradle
+
+      - name: Test
+        run: bash gradlew --no-daemon test
+
+      - name: Test counts (skipped is not passed)
+        if: always()
+        run: |
+          python3 - <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import glob, xml.etree.ElementTree as ET
+          t = f = e = s = 0
+          for p in glob.glob('**/build/test-results/test/*.xml', recursive=True):
+              r = ET.parse(p).getroot()
+              t += int(r.get('tests', 0)); f += int(r.get('failures', 0))
+              e += int(r.get('errors', 0)); s += int(r.get('skipped', 0))
+          print(f"tests={t} failures={f} errors={e} skipped={s}")
+          EOF
