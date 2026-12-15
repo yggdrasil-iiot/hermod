@@ -20,6 +20,8 @@ data class NcmdCommand(
     val type: String,           // "Double" | "Boolean" | "" (read)
     val doneNode: String? = null,
     val timeoutMs: Long? = null,
+    val sub: String? = null,    // signing principal ([CommandSigner]); null = unsigned
+    val sig: String? = null,    // base64 Ed25519 signature over the command preimage
 )
 
 data class NcmdResponse(
@@ -55,6 +57,8 @@ object SpbCodec {
             .addProperty("op", PropertyValue(PropertyDataType.String, cmd.op))
         cmd.doneNode?.let { propsBuilder.addProperty("doneNode", PropertyValue(PropertyDataType.String, it)) }
         cmd.timeoutMs?.let { propsBuilder.addProperty("timeoutMs", PropertyValue(PropertyDataType.Int64, it)) }
+        cmd.sub?.let { propsBuilder.addProperty("sub", PropertyValue(PropertyDataType.String, it)) }
+        cmd.sig?.let { propsBuilder.addProperty("sig", PropertyValue(PropertyDataType.String, it)) }
         val props: PropertySet = propsBuilder.createPropertySet()
 
         val metric = MetricBuilder(cmd.name, mdt(cmd.type), cmd.value)
@@ -77,6 +81,8 @@ object SpbCodec {
         val op = props?.getPropertyValue("op")?.value as? String ?: ""
         val doneNode = props?.getPropertyValue("doneNode")?.value as? String
         val timeoutMs = (props?.getPropertyValue("timeoutMs")?.value as? Number)?.toLong()
+        val sub = props?.getPropertyValue("sub")?.value as? String
+        val sig = props?.getPropertyValue("sig")?.value as? String
         return NcmdCommand(
             cmdId = payload.uuid,
             op = op,
@@ -85,6 +91,8 @@ object SpbCodec {
             type = typeName(metric.dataType),
             doneNode = doneNode,
             timeoutMs = timeoutMs,
+            sub = sub,
+            sig = sig,
         )
     }
 

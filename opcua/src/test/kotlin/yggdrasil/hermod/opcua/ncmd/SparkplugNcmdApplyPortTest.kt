@@ -64,4 +64,51 @@ class SparkplugNcmdApplyPortTest {
         assertTrue(out.ok, "detail was: ${out.detail}")
         assertEquals(1, fake.published.size)                   // exactly one publish (the call)
     }
+
+    // ---- signed commands (Heimdall REQUIRE_SIGNED_COMMAND) ----
+
+    private val testSigner = CommandSigner("hermod-worker",
+        java.security.KeyFactory.getInstance("Ed25519").generatePrivate(java.security.spec.PKCS8EncodedKeySpec(
+            java.util.Base64.getDecoder().decode(TestKeys.seededPkcs8B64()))))
+
+    private fun signedPort(fake: FakeMqttTransport) = SparkplugNcmdApplyPort(
+        fake, "Bifrost:Line1", "recipe-edge", deadlineMs = 2000, idgen = { "fixed-1" }, signer = testSigner)
+
+    private fun echoOk(fake: FakeMqttTransport) = fake.onPublish { _, bytes ->
+        val cmd = SpbCodec.decodeCommand(bytes)
+        fake.deliver("bifrost/Bifrost:Line1/RESULT/recipe-edge", SpbCodec.encodeResponse(NcmdResponse(cmd.cmdId, true)))
+    }
+
+    @Test fun `a signed write carries sub and a signature over the decoded command`() {
+        val fake = FakeMqttTransport(); echoOk(fake)
+        assertTrue(signedPort(fake).write("ns=2;s=Recipe/Rpm", "Double", "1500").ok)
+        val cmd = SpbCodec.decodeCommand(fake.lastPublished("spBv1.0/Bifrost:Line1/NCMD/recipe-edge")!!)
+        assertEquals("hermod-worker", cmd.sub)
+        // The edge verifies against what it decodes, so sign the decoded fields and compare.
+        assertEquals(testSigner.sign("Bifrost:Line1", "recipe-edge", cmd.cmdId, cmd.name, cmd.value, cmd.type), cmd.sig)
+        assertEquals(1500.0, cmd.value)
+    }
+
+    @Test fun `a signed call carries sub and sig`() {
+        val fake = FakeMqttTransport(); echoOk(fake)
+        assertTrue(signedPort(fake).call("ns=2;s=Recipe/ApplyRecipe", "ns=2;s=Recipe/ApplyDone", 1000,
+            DoneClearMode.ON_RELEASE).ok)
+        val cmd = SpbCodec.decodeCommand(fake.lastPublished("spBv1.0/Bifrost:Line1/NCMD/recipe-edge")!!)
+        assertEquals("hermod-worker", cmd.sub)
+        assertEquals(testSigner.sign("Bifrost:Line1", "recipe-edge", cmd.cmdId, cmd.name, true, "Boolean"), cmd.sig)
+    }
+
+    @Test fun `a read stays unsigned`() {
+        val fake = FakeMqttTransport(); echoOk(fake)
+        signedPort(fake).read("ns=2;s=Recipe/Rpm")
+        val cmd = SpbCodec.decodeCommand(fake.lastPublished("bifrost/Bifrost:Line1/QUERY/recipe-edge")!!)
+        assertNull(cmd.sub); assertNull(cmd.sig)
+    }
+
+    @Test fun `without a signer commands carry no sub or sig`() {
+        val fake = FakeMqttTransport(); echoOk(fake)
+        SparkplugNcmdApplyPort(fake, "Bifrost:Line1", "recipe-edge", deadlineMs = 2000).write("ns=2;s=Recipe/Rpm", "Double", "1500")
+        val cmd = SpbCodec.decodeCommand(fake.lastPublished("spBv1.0/Bifrost:Line1/NCMD/recipe-edge")!!)
+        assertNull(cmd.sub); assertNull(cmd.sig)
+    }
 }
