@@ -28,13 +28,16 @@ import java.util.concurrent.TimeoutException
  * @param group/edge Sparkplug identity of Heimdall's command edge (topics derived below).
  * @param deadlineMs base await deadline for write/read (call adds the bridge's own poll budget).
  * @param idgen cmdId generator (overridable for deterministic tests).
+ * @param signer signs write and call commands for an edge that requires signed commands; null sends
+ *   them unsigned. Reads go to the QUERY topic, which the edge does not authorize, so they stay unsigned.
  */
 class SparkplugNcmdApplyPort(
     private val transport: MqttTransport,
-    group: String,
-    edge: String,
+    private val group: String,
+    private val edge: String,
     private val deadlineMs: Long = 15_000,
     private val idgen: () -> String = { UUID.randomUUID().toString() },
+    private val signer: CommandSigner? = null,
 ) : ApplyPort, AutoCloseable {
 
     private val ncmdTopic  = "spBv1.0/$group/NCMD/$edge"
@@ -69,6 +72,11 @@ class SparkplugNcmdApplyPort(
         }
     }
 
+    /** Adds `sub`/`sig` when a [signer] is configured. */
+    private fun signed(cmd: NcmdCommand): NcmdCommand = signer?.let {
+        cmd.copy(sub = it.principal, sig = it.sign(group, edge, cmd.cmdId, cmd.name, cmd.value, cmd.type))
+    } ?: cmd
+
     override fun read(nodeId: String): ReadResult {
         val cmdId = idgen()
         val resp = exchange(cmdId, queryTopic, NcmdCommand(cmdId, "read", nodeId, null, ""), deadlineMs)
@@ -79,7 +87,7 @@ class SparkplugNcmdApplyPort(
     override fun write(nodeId: String, type: String, value: String): ApplyOutcome {
         val cmdId = idgen()
         val v: Any = if (type == "Double") value.toDouble() else value
-        val resp = exchange(cmdId, ncmdTopic, NcmdCommand(cmdId, "write", nodeId, v, type), deadlineMs)
+        val resp = exchange(cmdId, ncmdTopic, signed(NcmdCommand(cmdId, "write", nodeId, v, type)), deadlineMs)
             ?: return ApplyOutcome(false, "ncmd write timeout")
         return ApplyOutcome(resp.ok, resp.detail)
     }
@@ -95,8 +103,8 @@ class SparkplugNcmdApplyPort(
                 detail = "doneClear mode $doneClear not implemented in the NCMD apply path")
         }
         val cmdId = idgen()
-        val cmd = NcmdCommand(cmdId, "call", commandNodeId, true, "Boolean",
-            doneNode = doneNodeId, timeoutMs = timeoutMs)
+        val cmd = signed(NcmdCommand(cmdId, "call", commandNodeId, true, "Boolean",
+            doneNode = doneNodeId, timeoutMs = timeoutMs))
         // The bridge itself may poll up to timeoutMs; add that to our base deadline.
         val resp = exchange(cmdId, ncmdTopic, cmd, deadlineMs + timeoutMs)
             ?: return ApplyOutcome(false, "ncmd call timeout")
@@ -113,8 +121,12 @@ class SparkplugNcmdApplyPort(
             // Defaults = Heimdall's own (NcmdOpcUaBridgeMain: SPB_GROUP, SPB_EDGE).
             val group = System.getenv("HERMOD_SPB_GROUP") ?: "Bifrost:Line1"
             val edge  = System.getenv("HERMOD_SPB_EDGE") ?: "recipe-edge-cmd"
+            // Read before connecting: half a signer configuration fails here, not on the first command.
+            val signer = CommandSigner.fromEnv()
+            println(if (signer == null) "[hermod] ncmd commands are unsigned"
+                    else "[hermod] ncmd commands are signed as ${signer.principal}")
             val transport = PahoMqttTransport(url, "hermod-ncmd-${UUID.randomUUID()}")
-            return SparkplugNcmdApplyPort(transport, group, edge)
+            return SparkplugNcmdApplyPort(transport, group, edge, signer = signer)
         }
     }
 }
