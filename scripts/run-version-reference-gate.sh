@@ -15,6 +15,9 @@
 #   V2 lineage (independent): the twin's /api/drift finding is provenanceVerified with the SAME
 #                 contentSha256 (twin-computed) + defRef → both independently derived & agree.
 #   V-verify (independent SHA<->content binding, off runtime path): sha256(git show <defRef>) == manifest.
+#   V-attest: ① publishes SIGNED (a key, trust anchor and policy made under the throwaway registry; nothing
+#                 signed is committed); hermod runs with HERMOD_REQUIRE_ATTESTATION=1 and logs "attested by
+#                 alice"; the twin reports the attestation SIGNED by alice.
 #   (V4 tampered->409 / V5 unresolvable->409 are hermod @WebMvcTest unit tests; the twin reject is
 #    SetpointDefRefTest — verification is against bootDigest fixed at boot, so not live per-request.)
 #
@@ -35,6 +38,7 @@ export HERMOD_WF_POLL_MS="${HERMOD_WF_POLL_MS:-3000}"
 export HERMOD_FAULT_INJECT=1
 export HERMOD_OPCUA_URL="${HERMOD_OPCUA_URL:-opc.tcp://localhost:48400}"
 export HERMOD_APPLY_MODE=direct   # this gate proves the direct OPC UA write path, which bypasses Heimdall; it must be named explicitly (default is ncmd)
+export HERMOD_REQUIRE_ATTESTATION=1   # this gate publishes signed and requires the attestation (V-attest)
 
 FIX="scripts/fixtures/compose"
 API="http://localhost:18090"
@@ -91,14 +95,28 @@ LAB_WIN="$(cygpath -m "$SPARKPLUG_LAB_DIR" 2>/dev/null || echo "$SPARKPLUG_LAB_D
 : > "$PUBLISH_LOG"
 # RecipePublish lives in bifrost core (it moved out of the lab); the lab stays the source repo of the yaml.
 # The paths contain spaces, so each is quoted inside exec.args.
-( cd "$BIFROST_DIR" && mvn -q -pl core -am -DskipTests install && \
+# V-attest: the publisher alice gets a key (Bifrost's own keygen), is registered in the registry's trust anchor and
+# holds `publish` on the recipe publication; RecipePublish then signs manifest.dsse.json.
+KEYS="$REG-keys"
+rm -rf "$KEYS"; mkdir -p "$KEYS" "$REG/identity"
+KEYS_WIN="$(cygpath -m "$KEYS" 2>/dev/null || echo "$KEYS")"
+( cd "$BIFROST_DIR" && mvn -q -pl core,gates -am -DskipTests install && \
+  java -jar gates/target/bifrost-gates.jar identity keygen alice --out "$KEYS_WIN" ) 2>>"$PUBLISH_LOG" | head -1 \
+  > "$REG/identity/authorized-keys.jsonl"
+grep -q '"alice"' "$REG/identity/authorized-keys.jsonl" || { cat "$PUBLISH_LOG"; fail "V-attest: alice not registered"; }
+cat > "$REG/identity/activation-policy.json" <<'JSON'
+{"version":"1","default":"deny","rules":[
+ {"id":"publish-line1","principal":"alice","action":"publish","target":"recipe-publication","kind":"recipe-setpoints","ref":"line1"}]}
+JSON
+( cd "$BIFROST_DIR" && \
   mvn -q -f core/pom.xml exec:java -Dexec.mainClass=yggdrasil.bifrost.core.schema.RecipePublish \
-    "-Dexec.args=\"$REG_WIN\" \"$LAB_WIN\" model/recipe-setpoints.yaml line1 1.0.0" ) >"$PUBLISH_LOG" 2>&1 \
-  || { cat "$PUBLISH_LOG"; fail "① publish failed"; }
+    "-Dexec.args=\"$REG_WIN\" \"$LAB_WIN\" model/recipe-setpoints.yaml line1 1.0.0 --by alice --by-key \"$KEYS_WIN/alice.key\"" ) \
+  >>"$PUBLISH_LOG" 2>&1 || { cat "$PUBLISH_LOG"; fail "① publish failed"; }
 PUB_DIR="$REG/recipe/line1/1.0.0"
 PUB_CANON_RAW="$PUB_DIR/recipe-setpoints.yaml"
 PUB_CANON="$(cygpath -m "$PUB_CANON_RAW" 2>/dev/null || echo "$PUB_CANON_RAW")"
 [ -f "$PUB_CANON" ] || fail "published canonical missing at $PUB_CANON (see $PUBLISH_LOG)"
+[ -f "$PUB_DIR/manifest.dsse.json" ] || fail "V-attest: no manifest.dsse.json after a signed publish (see $PUBLISH_LOG)"
 DEFREF="$(grep -oE '"defRef"[^,]*' "$PUB_DIR/manifest.json" | grep -oE '[0-9a-f]{40}' | head -1)"
 MANIFEST_SHA="$(grep -oE '"contentSha256"[^,]*' "$PUB_DIR/manifest.json" | grep -oE '[0-9a-f]{64}' | head -1)"
 [ -n "$DEFREF" ] || fail "no defRef in $PUB_DIR/manifest.json"
@@ -184,7 +202,8 @@ applied()   { psql_q "SELECT value FROM command_audit WHERE run_id='$1' AND logi
 # published canonical is flow-style, one line per setpoint: `recipe.rpmSetpoint: { ..., desired: 1500, ... }`
 recovered_file() { grep 'rpmSetpoint' "$1" | grep -oE 'desired:[[:space:]]*[0-9.]+' | grep -oE '[0-9.]+' | head -1; }
 num_eq()    { awk -v a="$1" -v b="$2" 'BEGIN{d=a-b; if(d<0)d=-d; exit !(d<=0.001)}'; }
-drift_has_rpm() { curl -fsS "$DRIFT" | grep -q '"key":"recipe.rpmSetpoint"'; }
+# Only setpointFindings counts: setpointStatus.nodes lists every canonical node, drifted or not.
+drift_has_rpm() { curl -fsS "$DRIFT" | python -c 'import json, sys; sys.exit(0 if any(f.get("key") == "recipe.rpmSetpoint" for f in json.load(sys.stdin).get("setpointFindings") or []) else 1)'; }
 wait_drift()    { for i in $(seq 1 "${1:-20}"); do drift_has_rpm && return 0; sleep 2; done; return 1; }
 wait_no_drift() { for i in $(seq 1 "${1:-20}"); do drift_has_rpm || return 0; sleep 2; done; return 1; }
 wait_node() {  # $1=runId $2=node $3=state $4=tries
@@ -214,6 +233,9 @@ echo "$DRIFT_JSON" | grep -q '"provenanceVerified":true' || { echo "$DRIFT_JSON"
 echo "$DRIFT_JSON" | grep -q "\"contentSha256\":\"$MANIFEST_SHA\"" || { echo "$DRIFT_JSON"; fail "V2 twin contentSha256 != manifest $MANIFEST_SHA"; }
 echo "$DRIFT_JSON" | grep -q "\"defRef\":\"$DEFREF\"" || { echo "$DRIFT_JSON"; fail "V2 twin defRef != $DEFREF"; }
 echo "[GATE] V2 OK: twin independently verified — provenanceVerified, contentSha256=$MANIFEST_SHA, defRef=$DEFREF"
+echo "$DRIFT_JSON" | grep -q '"state":"SIGNED","publisher":"alice"' \
+  || { echo "$DRIFT_JSON"; fail "V-attest twin did not report the attestation SIGNED by alice"; }
+echo "[GATE] V-attest twin OK: setpointStatus attestation SIGNED by alice"
 
 RID="vref-happy-$(date +%s)"   # unique per invocation: Temporal retains prior workflowIds across worker restarts
 RESP=$(curl -fsS -X POST "$API/api/reconciliations" -H 'Content-Type: application/json' \
@@ -235,6 +257,9 @@ REC="$(recovered_file "$PUB_CANON")"; APP="$(applied "$RID")"
 [ -n "$APP" ] || fail "V1 no applied value in command_audit for run $RID"
 num_eq "$REC" "$APP" || fail "V1 round-trip mismatch: published desired=$REC vs applied=$APP"
 echo "[GATE] V1 OK: self-attested content_sha256=$PSHA == manifest ; applied $APP == published desired $REC ; def_ref stamped"
+grep -q "reconciliation canonical $MANIFEST_SHA attested by alice" "$API_LOG" \
+  || fail "V-attest hermod did not log the canonical as attested by alice"
+echo "[GATE] V-attest hermod OK: reconciliation ran under HERMOD_REQUIRE_ATTESTATION=1, canonical attested by alice"
 
 echo ""
 echo "[GATE] PASS run-version-reference-gate.sh"

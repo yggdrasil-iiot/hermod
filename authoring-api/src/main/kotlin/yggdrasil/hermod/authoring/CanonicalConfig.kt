@@ -9,7 +9,8 @@ import java.security.MessageDigest
  * Reads the canonical as RAW BYTES once (bootDigest = sha256(bytes)), parses the bean from the same bytes, and reads
  * the sibling manifest.json and, when present, Bifrost's publisher attestation manifest.dsse.json, each once: the
  * bytes checked are the bytes used. No git. When unset, everything is null → the controller fail-closes 409.
- * [requireAttestation] (HERMOD_REQUIRE_ATTESTATION=true) refuses a publication without an attestation.
+ * [requireAttestation] refuses a publication without an attestation. HERMOD_REQUIRE_ATTESTATION sets it: `true`, `on`
+ * or `1` require, `false`, `off` or `0` allow, unset or blank takes [REQUIRE_BY_DEFAULT]; any other value fails boot.
  */
 class CanonicalConfig(val file: File?, val requireAttestation: Boolean = false) {
     val rawBytes: ByteArray? = file?.takeIf { it.isFile }?.readBytes()
@@ -28,8 +29,21 @@ class CanonicalConfig(val file: File?, val requireAttestation: Boolean = false) 
 
     companion object {
         private val mapper = jacksonObjectMapper()
+
+        /** Whether an unsigned publication is refused when HERMOD_REQUIRE_ATTESTATION is unset. */
+        const val REQUIRE_BY_DEFAULT = false
+
         fun fromEnv(): CanonicalConfig = CanonicalConfig(System.getenv("HERMOD_RECIPE_SETPOINTS")?.let(::File),
-            System.getenv("HERMOD_REQUIRE_ATTESTATION")?.trim()?.lowercase() in setOf("true", "on", "1"))
+            requireAttestation(System.getenv("HERMOD_REQUIRE_ATTESTATION")))
+
+        /** Parses HERMOD_REQUIRE_ATTESTATION strictly, so a typo cannot silently pick either mode. */
+        fun requireAttestation(raw: String?): Boolean = when (raw?.trim()?.lowercase()) {
+            null, "" -> REQUIRE_BY_DEFAULT
+            "true", "on", "1" -> true
+            "false", "off", "0" -> false
+            else -> throw IllegalArgumentException(
+                "HERMOD_REQUIRE_ATTESTATION must be true, on, 1, false, off or 0, not '$raw'")
+        }
         fun sha256hex(b: ByteArray): String =
             MessageDigest.getInstance("SHA-256").digest(b).joinToString("") { "%02x".format(it) }
     }

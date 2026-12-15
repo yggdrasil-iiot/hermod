@@ -57,7 +57,7 @@ sensorRead (db.read) → recordPlan (db.upsert) → interlockAck (notify.email)
 
 ## 검증된 기능(+ 근거)
 
-테스트 스위트는 `./gradlew test`로 12개 Gradle 모듈에서 **578개 테스트, 실패 0건**을 실행한다. 단위·통합 테스트 외에도 게이트 스크립트(`scripts/run-*-gate.sh`), E2E Playwright 하네스, 크래시 복구 하네스가 실제 프로세스의 동작을 검증한다. 표의 각 행에 이를 입증하는 게이트 스크립트, 테스트 또는 GIF 링크가 있다.
+테스트 스위트는 `./gradlew test`로 12개 Gradle 모듈에서 **582개 테스트, 실패 0건**을 실행한다. 단위·통합 테스트 외에도 게이트 스크립트(`scripts/run-*-gate.sh`), E2E Playwright 하네스, 크래시 복구 하네스가 실제 프로세스의 동작을 검증한다. 표의 각 행에 이를 입증하는 게이트 스크립트, 테스트 또는 GIF 링크가 있다.
 
 | 기능 | 근거 |
 |---|---|
