@@ -56,8 +56,13 @@ class ReconciliationController(
                 return ResponseEntity.status(HttpStatus.CONFLICT).body(mapOf("error" to "canonical-unresolvable"))
             is ProvenanceService.Result.Tampered ->
                 return ResponseEntity.status(HttpStatus.CONFLICT).body(mapOf("error" to "canonical-tampered"))
+            is ProvenanceService.Result.AttestationRefused ->
+                return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(mapOf("error" to "canonical-attestation-refused", "reason" to r.reason))
             is ProvenanceService.Result.Ok -> r
         }
+        log.info("reconciliation canonical {} {}", prov.contentSha256,
+            prov.publisher?.let { "attested by $it" } ?: "unsigned: content hash checked, publisher not verified")
 
         seeder.seed(desired)
         val reconciliationId = req.reconciliationId ?: UUID.randomUUID().toString()
