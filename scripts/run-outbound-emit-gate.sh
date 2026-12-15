@@ -58,6 +58,7 @@ export HERMOD_WF_POLL_MS="${HERMOD_WF_POLL_MS:-3000}"
 export HERMOD_FAULT_INJECT=1
 export HERMOD_OPCUA_URL="${HERMOD_OPCUA_URL:-opc.tcp://localhost:48400}"
 export HERMOD_APPLY_MODE=direct   # this gate proves the direct OPC UA write path, which bypasses Heimdall; it must be named explicitly (default is ncmd)
+export HERMOD_REQUIRE_ATTESTATION=0   # this gate feeds an unsigned canonical; it names the mode so it does not depend on the default
 # ---- Outbound-emit wire config. Read by EmitConfig via System.getenv INSIDE the :authoring-api JVM.
 # NOTE (env forwarding, grounded): the emitter lives in :authoring-api, NOT the worker. `:app`'s
 # forwardHermodEnv also forwards HERMOD_EMIT_* to the worker, which ignores them (it does not emit). The
@@ -212,7 +213,8 @@ echo "[GATE] worker poll-bound ot-recipe-stage-activate@1.0.0"
 # Helpers
 aud() { psql_q "SELECT count(*) FROM command_audit WHERE node='$1' AND outcome='$2'"; }
 emit_count() { psql_q "SELECT count(*) FROM emitted_event WHERE run_id='$1' AND event_type='$2'"; }
-drift_has_rpm() { curl -fsS "$DRIFT" | grep -q '"key":"recipe.rpmSetpoint"'; }
+# Only setpointFindings counts: setpointStatus.nodes lists every canonical node, drifted or not.
+drift_has_rpm() { curl -fsS "$DRIFT" | python -c 'import json, sys; sys.exit(0 if any(f.get("key") == "recipe.rpmSetpoint" for f in json.load(sys.stdin).get("setpointFindings") or []) else 1)'; }
 wait_drift()    { for i in $(seq 1 "${1:-20}"); do drift_has_rpm && return 0; sleep 2; done; return 1; }
 wait_no_drift() { for i in $(seq 1 "${1:-20}"); do drift_has_rpm || return 0; sleep 2; done; return 1; }
 # Poll /api/drift until a finding shows a given reconciliation state (Jackson serializes the nullable

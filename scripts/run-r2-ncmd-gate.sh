@@ -45,6 +45,7 @@ export HERMOD_OPCUA_URL="${HERMOD_OPCUA_URL:-opc.tcp://localhost:48400}"
 #      of the rules in bifrost's heimdall/registry/policy.json (Bifrost:Line1 / recipe-edge), which
 #      this gate runs Heimdall with; Heimdall's own default edge (recipe-edge-cmd) has no rules there.
 export HERMOD_APPLY_MODE="${HERMOD_APPLY_MODE:-ncmd}"
+export HERMOD_REQUIRE_ATTESTATION=0   # this gate feeds an unsigned canonical; it names the mode so it does not depend on the default
 export HERMOD_MQTT_URL="${HERMOD_MQTT_URL:-tcp://localhost:1883}"
 export HERMOD_SPB_GROUP="${HERMOD_SPB_GROUP:-Bifrost:Line1}"
 export HERMOD_SPB_EDGE="${HERMOD_SPB_EDGE:-recipe-edge}"
