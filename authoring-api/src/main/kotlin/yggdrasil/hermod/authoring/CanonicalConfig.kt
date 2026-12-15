@@ -12,7 +12,7 @@ import java.security.MessageDigest
  * [requireAttestation] refuses a publication without an attestation. HERMOD_REQUIRE_ATTESTATION sets it: `true`, `on`
  * or `1` require, `false`, `off` or `0` allow, unset or blank takes [REQUIRE_BY_DEFAULT]; any other value fails boot.
  */
-class CanonicalConfig(val file: File?, val requireAttestation: Boolean = false) {
+class CanonicalConfig(val file: File?, val requireAttestation: Boolean = REQUIRE_BY_DEFAULT) {
     val rawBytes: ByteArray? = file?.takeIf { it.isFile }?.readBytes()
     val bootDigest: String? = rawBytes?.let { sha256hex(it) }
     val manifestBytes: ByteArray? = file?.parentFile?.resolve("manifest.json")?.takeIf { it.isFile }?.readBytes()
@@ -30,8 +30,11 @@ class CanonicalConfig(val file: File?, val requireAttestation: Boolean = false) 
     companion object {
         private val mapper = jacksonObjectMapper()
 
-        /** Whether an unsigned publication is refused when HERMOD_REQUIRE_ATTESTATION is unset. */
-        const val REQUIRE_BY_DEFAULT = false
+        /**
+         * Whether an unsigned publication is refused when HERMOD_REQUIRE_ATTESTATION is unset: it is. Gates that
+         * feed an unsigned canonical set HERMOD_REQUIRE_ATTESTATION=0.
+         */
+        const val REQUIRE_BY_DEFAULT = true
 
         fun fromEnv(): CanonicalConfig = CanonicalConfig(System.getenv("HERMOD_RECIPE_SETPOINTS")?.let(::File),
             requireAttestation(System.getenv("HERMOD_REQUIRE_ATTESTATION")))
