@@ -47,7 +47,10 @@ psql_q() { docker compose exec -T postgres psql -U hermod -d hermod "$@"; }
 kill_worker_jvms() {
   local pids
   pids=$({ jps -l | grep "yggdrasil.hermod.app.WorkerKt" || true; } | awk '{print $1}')
-  for p in $pids; do taskkill //F //T //PID "$p" >/dev/null 2>&1 || true; done
+  for p in $pids; do
+    if command -v taskkill >/dev/null 2>&1; then taskkill //F //T //PID "$p" >/dev/null 2>&1 || true
+    else kill -KILL "$p" >/dev/null 2>&1 || true; fi
+  done
   sleep 2
 }
 

@@ -94,13 +94,13 @@ ROGUE_LOG="$WORK/rogue.log"
 
 BRIDGE_PID=""
 
-# psql_q, kill_jvms_by come from scripts/lib/gate-common.sh (sourced above).
+# psql_q, kill_jvms_by, kill_pid_tree come from scripts/lib/gate-common.sh (sourced above).
 # Heimdall runs as `java -jar bifrost-heimdall.jar`; `jps -lm` reports the JAR path for a -jar launch,
 # not the main class, so match on the jar filename. `$!` of an MSYS-backgrounded native java does not
 # reliably equal the Win32 PID, so the recorded-PID kill is best-effort only.
 kill_bridge() {
-  if [ -n "$BRIDGE_PID" ]; then taskkill //F //T //PID "$BRIDGE_PID" >/dev/null 2>&1 || true; fi
-  { jps -lm 2>/dev/null | grep -i "bifrost-heimdall.jar" || true; } | awk '{print $1}' | while read -r p; do taskkill //F //T //PID "$p" >/dev/null 2>&1 || true; done
+  if [ -n "$BRIDGE_PID" ]; then kill_pid_tree "$BRIDGE_PID"; fi
+  { jps -lm 2>/dev/null | grep -i "bifrost-heimdall.jar" || true; } | awk '{print $1}' | while read -r p; do kill_pid_tree "$p"; done
 }
 cleanup() {
   kill_jvms_by "yggdrasil.hermod.authoring.AuthoringApplicationKt" || true; kill_jvms_by "yggdrasil.hermod.app.WorkerKt" || true; kill_jvms_by "yggdrasil.hermod.opcua.SimMainKt" || true; kill_bridge || true

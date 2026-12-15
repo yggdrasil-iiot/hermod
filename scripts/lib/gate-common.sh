@@ -28,12 +28,24 @@ psql_q() {
   docker compose exec -T postgres psql -U hermod -d hermod -tAc "$1" | tr -d '[:space:]'
 }
 
+# kill_pid_tree <pid> — best-effort kill of a process and its children. Windows (Git Bash) uses
+# taskkill //F //T; elsewhere the direct children are killed first, then the process itself.
+# Never fails the caller.
+kill_pid_tree() {
+  if command -v taskkill >/dev/null 2>&1; then
+    taskkill //F //T //PID "$1" >/dev/null 2>&1 || true
+  else
+    pkill -KILL -P "$1" >/dev/null 2>&1 || true
+    kill -KILL "$1" >/dev/null 2>&1 || true
+  fi
+}
+
 # kill_jvms_by <mainclass-substring> — best-effort kill every JVM whose `jps -l` main-class line
-# contains the given substring, killing the process TREE (//F //T) on Windows. Never fails the
-# caller (all steps are `|| true`). Generalizes the per-mainclass kill_*_jvms helpers.
+# contains the given substring, with its process tree (kill_pid_tree). Never fails the caller
+# (all steps are `|| true`). Generalizes the per-mainclass kill_*_jvms helpers.
 kill_jvms_by() {
   { jps -l 2>/dev/null | grep "$1" || true; } | awk '{print $1}' | while read -r p; do
-    taskkill //F //T //PID "$p" >/dev/null 2>&1 || true
+    kill_pid_tree "$p"
   done
 }
 
