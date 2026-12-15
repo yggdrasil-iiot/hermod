@@ -20,9 +20,17 @@
 #                         partial (opcua.call CONFIRMED==0; worker logs an ncmd timeout / permanent fail).
 #   T6 unsigned         : with Heimdall's REQUIRE_SIGNED_COMMAND on, an in-range Rpm write published
 #                         WITHOUT sub/sig -> DENY command.unsigned, no new APPLY.
+#   T7 other principal  : an in-range Rpm write signed as a principal the trust anchor does not register
+#                         -> DENY, no new APPLY.
+#   T8 other topic      : a signed in-range Rpm write published to another edge's NCMD topic -> the
+#                         publish succeeds and the bridge never sees it (no log line for that value).
+#
+# Command edge: Heimdall runs as Hermod's default command edge (recipe-edge-cmd) with bifrost's
+# command-only example policy heimdall/registry/policy.command.json and REQUIRE_MATCHING_RULE on, and
+# the worker runs with HERMOD_REQUIRE_SIGNED_COMMANDS on (plan checks H1-02, B1-02, B1-03).
 #
 # Signing: Heimdall runs with REQUIRE_SIGNED_COMMAND=on against a copy of bifrost's heimdall/registry whose
-# identity/authorized-keys.jsonl registers recipe-writer (the principal policy.json grants), keyed with
+# identity/authorized-keys.jsonl registers recipe-writer (the principal policy.command.json grants), keyed with
 # Bifrost's own `identity keygen`. hermod signs every write and call as recipe-writer
 # (HERMOD_COMMAND_PRINCIPAL / HERMOD_COMMAND_KEY_FILE), and the T3/T4 rogue publishes are signed with the
 # same key, so their denials come from the edge policy, not from a missing signature.
@@ -50,14 +58,15 @@ export HERMOD_FAULT_INJECT=1
 export HERMOD_OPCUA_URL="${HERMOD_OPCUA_URL:-opc.tcp://localhost:48400}"
 # ---- Approach B (NCMD) wire config: selects SparkplugNcmdApplyPort in the two :opcua blocks and
 #      points it at HiveMQ CE / the Sparkplug identity Heimdall authorizes. Forwarded to the worker
-#      JVM via app/build.gradle.kts forwardHermodEnv (every HERMOD_* var). Group/edge are the target
-#      of the rules in bifrost's heimdall/registry/policy.json (Bifrost:Line1 / recipe-edge), which
-#      this gate runs Heimdall with; Heimdall's own default edge (recipe-edge-cmd) has no rules there.
+#      JVM via app/build.gradle.kts forwardHermodEnv (every HERMOD_* var). Group/edge are Hermod's and
+#      Heimdall's default command edge, the target of the rules in bifrost's command-only example
+#      policy heimdall/registry/policy.command.json, which this gate runs Heimdall with.
 export HERMOD_APPLY_MODE="${HERMOD_APPLY_MODE:-ncmd}"
 export HERMOD_REQUIRE_ATTESTATION=0   # this gate feeds an unsigned canonical; it names the mode so it does not depend on the default
 export HERMOD_MQTT_URL="${HERMOD_MQTT_URL:-tcp://localhost:1883}"
 export HERMOD_SPB_GROUP="${HERMOD_SPB_GROUP:-Bifrost:Line1}"
-export HERMOD_SPB_EDGE="${HERMOD_SPB_EDGE:-recipe-edge}"
+export HERMOD_SPB_EDGE="${HERMOD_SPB_EDGE:-recipe-edge-cmd}"
+export HERMOD_REQUIRE_SIGNED_COMMANDS=true
 
 FIX="scripts/fixtures/compose"
 API="http://localhost:18090"
@@ -113,7 +122,7 @@ fail() {
 BIFROST_DIR="${BIFROST_DIR:-}"
 [ -n "$BIFROST_DIR" ] || fail "BIFROST_DIR not set — point it at the bifrost checkout (the dir containing pom.xml + heimdall/). No silent skip of the NCMD assertions."
 [ -f "$BIFROST_DIR/pom.xml" ] || fail "no pom.xml under BIFROST_DIR='$BIFROST_DIR'"
-[ -f "$BIFROST_DIR/heimdall/registry/policy.json" ] || fail "no heimdall/registry/policy.json under BIFROST_DIR='$BIFROST_DIR'"
+[ -f "$BIFROST_DIR/heimdall/registry/policy.command.json" ] || fail "no heimdall/registry/policy.command.json under BIFROST_DIR='$BIFROST_DIR' (bifrost with yggdrasil-iiot/bifrost#73 needed)"
 [ -f "$BIFROST_DIR/docker-compose.yml" ] || fail "no docker-compose.yml under BIFROST_DIR='$BIFROST_DIR' (needs the hivemq-ce service)"
 # docker compose is a NATIVE Windows binary: an MSYS /c/... path passed to `-f` becomes an invalid
 # C:\c\... path. cygpath -m yields a Windows path with forward slashes that docker accepts (the
@@ -177,7 +186,7 @@ kill_bridge   # mop up an orphan from a prior aborted run before claiming the sa
 rm -rf "$WORK/command-ledger"   # Heimdall keeps its bdSeq and command ledger here (required)
 : > "$BRIDGE_LOG"
 MQTT_URL="$HERMOD_MQTT_URL" OPCUA_URL="$HERMOD_OPCUA_URL" SPB_GROUP="$HERMOD_SPB_GROUP" SPB_EDGE="$HERMOD_SPB_EDGE" \
-  POLICY_PATH="$(native_path "$(pwd)/$HREG/policy.json")" \
+  POLICY_PATH="$(native_path "$(pwd)/$HREG/policy.command.json")" REQUIRE_MATCHING_RULE=on \
   REGISTRY_PATH="$(native_path "$(pwd)/$HREG")" \
   CONFORMANCE_PATH="$(native_path "$(pwd)/$HREG/conformance/Line1-Mixer/1.0.0.json")" \
   COMMAND_LEDGER_PATH="$(native_path "$(pwd)/$WORK/command-ledger")" \
@@ -187,6 +196,8 @@ BRIDGE_PID=$!
 wait_for_log "$BRIDGE_LOG" "\[BRIDGE\] ready" 90 || { cat "$BRIDGE_LOG" 2>/dev/null || true; fail "Heimdall did not reach '[BRIDGE] ready'"; }
 grep -q "\[BRIDGE\] enforcement = enforcing" "$BRIDGE_LOG" || fail "Heimdall is not enforcing — the deny assertions below would prove nothing"
 grep -q "\[BRIDGE\] REQUIRE_SIGNED_COMMAND on" "$BRIDGE_LOG" || fail "Heimdall did not announce REQUIRE_SIGNED_COMMAND on"
+grep -q "\[BRIDGE\] start group=$HERMOD_SPB_GROUP edge=$HERMOD_SPB_EDGE .*requireMatchingRule=true" "$BRIDGE_LOG" \
+  || fail "Heimdall did not print its start line for $HERMOD_SPB_EDGE with REQUIRE_MATCHING_RULE on"
 echo "[GATE] Heimdall ready, enforcing (pid tree $BRIDGE_PID)"
 
 # ---------------------------------------------------------------------------
@@ -221,7 +232,9 @@ wait_node() {  # $1=runId $2=node $3=state $4=tries
   return 1
 }
 reconcile() {  # $1=reconciliationId $2=proposalRef
-  curl -fsS -X POST "$API/api/reconciliations" -H 'Content-Type: application/json' \
+  # A fresh request id per call: without one the key is "reconciliation:"+id, so a second gate run against the
+  # same database would get the first run's execution back and start nothing (R01).
+  curl -fsS -X POST "$API/api/reconciliations" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' \
     -d "{\"reconciliationId\":\"$1\",\"nodes\":[\"recipe.rpmSetpoint\"],\"source\":\"r2-ncmd-gate\",\"proposalRef\":\"$2\"}"
 }
 apply_count() { grep -c "\[BRIDGE\] APPLY cmd=$1" "$BRIDGE_LOG" 2>/dev/null || echo 0; }
@@ -307,6 +320,28 @@ grep -qE "\[BRIDGE\] DENY cmd=$RPM_NODE val=1600(\.0)? reason=command.unsigned" 
 APPLY_AFTER=$(apply_count "$RPM_NODE")
 [ "$APPLY_AFTER" = "$APPLY_BEFORE" ] || fail "T6 an APPLY for $RPM_NODE appeared after the unsigned publish (before=$APPLY_BEFORE after=$APPLY_AFTER)"
 echo "[GATE] T6 OK: unsigned in-range write denied at the edge (command.unsigned), no new APPLY"
+
+# ---------------------------------------------------------------------------
+echo "[GATE] ===== T7: other principal — a write signed as an unregistered principal -> DENY, no APPLY ====="
+APPLY_BEFORE=$(apply_count "$RPM_NODE")
+rogue "$RPM_NODE" 1700 Double --sign intruder "$SIGN_KEY"
+sleep 3
+grep -qE "\[BRIDGE\] DENY cmd=$RPM_NODE val=1700(\.0)? reason=" "$BRIDGE_LOG" || fail "T7 bridge did not DENY the Rpm=1700 write signed as an unregistered principal"
+APPLY_AFTER=$(apply_count "$RPM_NODE")
+[ "$APPLY_AFTER" = "$APPLY_BEFORE" ] || fail "T7 an APPLY for $RPM_NODE appeared after the unregistered-principal publish (before=$APPLY_BEFORE after=$APPLY_AFTER)"
+echo "[GATE] T7 OK: $(grep -oE "DENY cmd=$RPM_NODE val=1700(\.0)? reason=[^ ]+" "$BRIDGE_LOG" | head -1 | sed 's/.*reason=//'), no new APPLY"
+
+# ---------------------------------------------------------------------------
+echo "[GATE] ===== T8: other topic — a signed write to another edge's NCMD topic never reaches the bridge ====="
+APPLY_BEFORE=$(apply_count "$RPM_NODE")
+MQTT_URL="$HERMOD_MQTT_URL" SPB_GROUP="$HERMOD_SPB_GROUP" SPB_EDGE="recipe-edge" \
+  java -cp "$HEIMDALL_JAR" yggdrasil.bifrost.heimdall.RogueNcmd "$RPM_NODE" 1800 Double --sign recipe-writer "$SIGN_KEY" \
+  >>"$ROGUE_LOG" 2>&1 || fail "T8 publish to the other edge's topic failed (see $ROGUE_LOG)"
+sleep 3
+if grep -qE "cmd=$RPM_NODE val=1800(\.0)?" "$BRIDGE_LOG"; then fail "T8 the bridge saw a command published to another edge's topic"; fi
+APPLY_AFTER=$(apply_count "$RPM_NODE")
+[ "$APPLY_AFTER" = "$APPLY_BEFORE" ] || fail "T8 an APPLY for $RPM_NODE appeared after the other-topic publish"
+echo "[GATE] T8 OK: published to spBv1.0/$HERMOD_SPB_GROUP/NCMD/recipe-edge, the bridge on $HERMOD_SPB_EDGE saw nothing"
 
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== T5: fail-closed — bridge down -> hermod ncmd write times out -> no completion, no partial ====="
