@@ -58,6 +58,7 @@ class RunReconciler(
                initialDelayString = "\${hermod.reconciler.initialDelayMs:10000}")
     fun sweep() {
         if (System.getenv("HERMOD_RECONCILER_DISABLED") == "1") return
+        emitter?.flushPending()   // resend governance events claimed while the broker was unreachable
         for (row in runStore.archivedOrInFlight(graceMs)) reconcile(row.runId)
     }
 

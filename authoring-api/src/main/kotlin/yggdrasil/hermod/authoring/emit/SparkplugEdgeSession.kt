@@ -46,11 +46,16 @@ open class SparkplugEdgeSession(
         Unit
     }
 
-    open fun publishNdata(ev: GovernanceEvent): Unit = synchronized(lock) {
-        if (!transport.connected) { log.debug("emit dropped (disconnected): {}", ev.runId); return }
-        seq = (seq + 1) % 256
-        safe { transport.publish(ndata, SpbNodeCodec.encodeNdata(ev, seq)) }
-        Unit
+    /** Hands one NDATA to the MQTT client. Returns false when it did not: not connected, or the
+     *  publish threw. The sequence number advances only on success, so a failed attempt leaves no
+     *  gap a host would read as a lost message. True means handed to a connected client at QoS 0,
+     *  not received by a subscriber. */
+    open fun publishNdata(ev: GovernanceEvent): Boolean = synchronized(lock) {
+        if (!transport.connected) { log.debug("emit deferred (disconnected): {}", ev.runId); return false }
+        val next = (seq + 1) % 256
+        val sent = safe { transport.publish(ndata, SpbNodeCodec.encodeNdata(ev, next)); true } ?: false
+        if (sent) seq = next
+        sent
     }
 
     private fun onNcmd(bytes: ByteArray) {

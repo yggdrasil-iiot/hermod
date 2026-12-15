@@ -24,24 +24,34 @@ class GovernanceEventEmitterTest {
 
     // ---- fakes ----
 
-    /** In-memory write-once claim set (no DB). */
+    /** In-memory write-once claim set (no DB). Mirrors [EmittedEventStore.unpublished]'s filter. */
     private class FakeEmittedLog : EmittedEventStore({ error("no db in unit test") }) {
-        private val claims = HashSet<Pair<String, String>>()
-        override fun tryClaim(runId: String, eventType: String, atMillis: Long): Boolean =
-            claims.add(runId to eventType)
+        private class Claim(val at: Long, val json: String?, var publishedAt: Long? = null)
+        private val claims = LinkedHashMap<Pair<String, String>, Claim>()
+        override fun tryClaim(runId: String, eventType: String, atMillis: Long, eventJson: String?): Boolean =
+            if ((runId to eventType) in claims) false else { claims[runId to eventType] = Claim(atMillis, eventJson); true }
         override fun claimed(runId: String, eventType: String): Boolean =
             (runId to eventType) in claims
+        override fun markPublished(runId: String, eventType: String, atMillis: Long) {
+            claims[runId to eventType]?.publishedAt = atMillis
+        }
+        override fun unpublished(limit: Int): List<Pending> = claims.entries
+            .filter { (k, c) -> c.publishedAt == null && c.json != null &&
+                !(k.second == "RECONCILING" && (claimed(k.first, "CONFIRMED") || claimed(k.first, "RECON_FAILED"))) }
+            .sortedBy { it.value.at }.take(limit)
+            .map { (k, c) -> Pending(k.first, k.second, c.json!!) }
+        fun published(runId: String, eventType: String) = claims[runId to eventType]?.publishedAt != null
     }
 
-    /** Captures the GovernanceEvents the emitter hands to publishNdata. */
-    private class CapturingSession(val events: MutableList<GovernanceEvent> = mutableListOf()) :
+    /** Captures the GovernanceEvents the emitter hands to publishNdata; [online] false = broker unreachable. */
+    private class CapturingSession(val events: MutableList<GovernanceEvent> = mutableListOf(), var online: Boolean = true) :
         SparkplugEdgeSession(FakeEdgeNodeTransport(), "Hermod", "Governance", { emptyList() }) {
-        override fun publishNdata(ev: GovernanceEvent) { events += ev }
+        override fun publishNdata(ev: GovernanceEvent): Boolean { if (!online) return false; events += ev; return true }
     }
 
     private class ThrowingSession :
         SparkplugEdgeSession(FakeEdgeNodeTransport(), "Hermod", "Governance", { emptyList() }) {
-        override fun publishNdata(ev: GovernanceEvent): Unit = throw RuntimeException("boom")
+        override fun publishNdata(ev: GovernanceEvent): Boolean = throw RuntimeException("boom")
     }
 
     private class FakePort(
@@ -184,5 +194,65 @@ class GovernanceEventEmitterTest {
         assertEquals("CONFIRMED", ev.type)
         assertEquals(1450.0, ev.nodes.first().value)   // audit enrichment unaffected
         assertNull(ev.defRef)
+    }
+
+    // ---- redelivery: a claim is not a publish ----
+
+    @Test fun `an event decided while the broker is unreachable is sent by the next flush with its own timestamp`() {
+        val s = CapturingSession(online = false); val log = FakeEmittedLog()
+        var clock = 1000L
+        val e = GovernanceEventEmitter(s, log, { staged }, ::audit, { clock }, ::noDefRef)
+        e.observe("wf-1", row(), FakePort("COMPLETED"))
+        e.observe("wf-1", row(), FakePort("COMPLETED"))       // a later observe does not re-decide it
+        assertTrue(s.events.isEmpty()); assertFalse(log.published("wf-1", "CONFIRMED"))
+        clock = 5000L; s.online = true
+        e.flushPending()
+        val ev = s.events.single()
+        assertEquals("CONFIRMED", ev.type)
+        assertEquals(1000L, ev.atMillis)                          // the decision time, not the resend time
+        assertEquals(1450.0, ev.nodes.single().value)
+        assertTrue(log.published("wf-1", "CONFIRMED"))
+        e.flushPending()
+        assertEquals(1, s.events.size)                            // sent once
+    }
+
+    @Test fun `an event sent on the first try is not sent again by a flush`() {
+        val s = CapturingSession(); val log = FakeEmittedLog()
+        val e = emitter(s, log)
+        e.observe("wf-1", row(), FakePort("COMPLETED"))
+        e.flushPending()
+        assertEquals(1, s.events.size)
+        assertTrue(log.published("wf-1", "CONFIRMED"))
+    }
+
+    @Test fun `a flush sends pending events oldest first`() {
+        val s = CapturingSession(online = false); val log = FakeEmittedLog()
+        var clock = 1000L
+        val e = GovernanceEventEmitter(s, log, { staged }, ::audit, { clock }, ::noDefRef)
+        e.observe("wf-a", row(), FakePort("COMPLETED"))
+        clock = 2000L
+        e.observe("wf-b", row(), FakePort("FAILED"))
+        s.online = true
+        e.flushPending()
+        assertEquals(listOf("wf-a" to 1000L, "wf-b" to 2000L), s.events.map { it.runId to it.atMillis })
+    }
+
+    @Test fun `a RECONCILING left unsent is dropped once the run reached a terminal`() {
+        val s = CapturingSession(online = false); val log = FakeEmittedLog()
+        val e = emitter(s, log)
+        e.observe("wf-1", row(), FakePort("RUNNING", mapOf("stage" to "DONE", "activate" to "RUNNING")))
+        e.observe("wf-1", row(), FakePort("COMPLETED"))
+        s.online = true
+        e.flushPending()
+        assertEquals(listOf("CONFIRMED"), s.events.map { it.type })   // no stale in-flight state after the outcome
+    }
+
+    @Test fun `a flush that fails is fail-open`() {
+        val log = FakeEmittedLog()
+        GovernanceEventEmitter(CapturingSession(online = false), log, { staged }, ::audit, { 1L }, ::noDefRef)
+            .observe("wf-1", row(), FakePort("COMPLETED"))
+        val e = GovernanceEventEmitter(ThrowingSession(), log, { staged }, ::audit, { 1L }, ::noDefRef)
+        assertDoesNotThrow { e.flushPending() }
+        assertFalse(log.published("wf-1", "CONFIRMED"))
     }
 }
