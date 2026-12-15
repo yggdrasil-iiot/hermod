@@ -12,6 +12,7 @@ interface EdgeNodeTransport : AutoCloseable {
     val connected: Boolean
     /** Register the NDEATH will (topic+payload) THEN connect. */
     fun connectWithWill(willTopic: String, willPayload: ByteArray)
+    /** Hands the message to the client; throws when it cannot (e.g. not connected). */
     fun publish(topic: String, payload: ByteArray)
     fun subscribe(topic: String, handler: (ByteArray) -> Unit)
     /** Fired on a successful (re)connect; the session (re)issues NBIRTH here. */
@@ -60,7 +61,10 @@ class PahoEdgeNodeTransport(brokerUrl: String, clientId: String) : EdgeNodeTrans
         // Sparkplug B mandates QoS 0 for NBIRTH/NDATA (fire-and-forget). The ASYNC publish returns without
         // waiting for a delivery token, so this is safe to call from the Paho callback thread (NBIRTH) and
         // never blocks the reconcile/API thread (NDATA) — the emit surface is FAIL-OPEN.
-        if (client.isConnected) client.publish(topic, payload, 0, false)
+        // Throw rather than drop when the link is down, so the session can report the event as not
+        // sent and the emitter retries it (a silent no-op here would be recorded as published).
+        check(client.isConnected) { "MQTT client not connected" }
+        client.publish(topic, payload, 0, false)
     }
     override fun subscribe(topic: String, handler: (ByteArray) -> Unit) {
         subs += topic to handler

@@ -65,6 +65,11 @@ CREATE TABLE IF NOT EXISTS emitted_event (
   emitted_at BIGINT NOT NULL,
   PRIMARY KEY (run_id, event_type)
 );
+-- Redelivery: the event as claimed, and when it was handed to a connected MQTT client. A row with
+-- event_json and no published_at is retried by the sweep. Rows written before these columns have no
+-- event_json and are never retried.
+ALTER TABLE emitted_event ADD COLUMN IF NOT EXISTS event_json TEXT;
+ALTER TABLE emitted_event ADD COLUMN IF NOT EXISTS published_at BIGINT;
 
 -- R4 canary/rollback: per-unit active FSM-spec version pointer (spec 2026-07-02 §5).
 -- Spec CONTENT + approval stay Git-canonical (model/fsm/*.yaml); this holds only "which version is

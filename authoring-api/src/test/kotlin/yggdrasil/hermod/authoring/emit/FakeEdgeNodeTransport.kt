@@ -21,7 +21,13 @@ class FakeEdgeNodeTransport(override var connected: Boolean = true) : EdgeNodeTr
         connected = true
     }
 
-    override fun publish(topic: String, payload: ByteArray) { published += topic to payload }
+    /** When true, [publish] throws, as the Paho transport does when the link dropped. */
+    var failPublish = false
+
+    override fun publish(topic: String, payload: ByteArray) {
+        check(!failPublish) { "MQTT client not connected" }
+        published += topic to payload
+    }
     override fun subscribe(topic: String, handler: (ByteArray) -> Unit) { subs[topic] = handler }
     override fun onConnected(handler: (Boolean) -> Unit) { onConnectedCb = handler }
     override fun close() {}

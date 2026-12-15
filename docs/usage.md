@@ -264,7 +264,7 @@ The keys below configure the OT adapters, governance features, delegation, and L
 
 | Key | Purpose |
 |---|---|
-| `HERMOD_EMIT_MODE` | Turns on the outbound governance-event emit (hermod's own Sparkplug edge node: NBIRTH / NDATA, answers a Rebirth NCMD). Presence check: any value, even empty or `0`, turns it on. Unset → off. |
+| `HERMOD_EMIT_MODE` | Turns on the outbound governance-event emit (hermod's own Sparkplug edge node: NBIRTH / NDATA, answers a Rebirth NCMD). Presence check: any value, even empty or `0`, turns it on. Unset → off. Each run emits at most one event of each type (`RECONCILING`, `CONFIRMED`, `RECON_FAILED`). An event is stored when decided and marked published only once handed to a connected MQTT client. Events decided while the broker is unreachable are resent by the reconciler sweep after the connection returns, oldest first, with their original timestamps; a `RECONCILING` event whose run has already ended is not resent. NDATA is QoS 0, as Sparkplug B specifies: a message lost after hand-off is not resent. |
 | `HERMOD_EMIT_MQTT_URL` | Broker for the governance emit. No default; required when `HERMOD_EMIT_MODE` is set, otherwise the control plane fails to boot. |
 | `HERMOD_EMIT_GROUP` | Sparkplug group of the emit session. Default `Hermod`. |
 | `HERMOD_EMIT_EDGE` | Edge node id of the emit session. Default `Governance`. The MQTT client id is `hermod-<group>-<edge>`. |

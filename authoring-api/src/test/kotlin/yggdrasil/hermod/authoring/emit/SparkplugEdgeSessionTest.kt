@@ -52,7 +52,19 @@ class SparkplugEdgeSessionTest {
     @Test fun `publishNdata is dropped when disconnected (fail-open)`() {
         val t = FakeEdgeNodeTransport(connected = false)
         val s = SparkplugEdgeSession(t, "Hermod", "Governance", { emptyList() })
-        s.publishNdata(sampleEvent())   // no connect → no throw, nothing published
+        assertFalse(s.publishNdata(sampleEvent()))   // no connect → no throw, nothing published, reported
         assertTrue(t.published.isEmpty())
+    }
+
+    @Test fun `a publish that throws is reported and does not consume a sequence number`() {
+        val t = FakeEdgeNodeTransport(); val s = SparkplugEdgeSession(t, "Hermod", "Governance", { emptyList() })
+        s.start(); t.fireConnected(false)
+        assertTrue(s.publishNdata(sampleEvent()))          // seq 1
+        t.failPublish = true
+        assertFalse(s.publishNdata(sampleEvent()))         // link dropped between check and publish
+        t.failPublish = false
+        assertTrue(s.publishNdata(sampleEvent()))          // seq 2, not 3: a host sees no gap
+        val ndata = t.published.filter { it.first.contains("/NDATA/") }
+        assertEquals(listOf(1L, 2L), ndata.map { seqOf(it.second) })
     }
 }
