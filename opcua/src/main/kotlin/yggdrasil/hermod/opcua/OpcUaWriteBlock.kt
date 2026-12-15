@@ -1,5 +1,6 @@
 package yggdrasil.hermod.opcua
 
+import yggdrasil.hermod.opcua.ncmd.TrackedApplyPort
 import yggdrasil.hermod.sdk.*
 
 /**
@@ -80,19 +81,30 @@ class OpcUaWriteBlock(
                 }
             }
 
-            // ③ Capture prior
-            val prior = effectiveApply.read(nodeDef.nodeId)
-            priorMap[logical] = prior.value
-
-            // ④ Write
-            val outcome = effectiveApply.write(nodeDef.nodeId, nodeDef.type, value)
+            // ③ Capture prior, ④ Write. On the NCMD path each row is a tracked attempt (R02): a held step that runs
+            // again reuses the prior it captured the first time and sends nothing for rows already applied.
+            val port = effectiveApply
+            val outcome = if (port is TrackedApplyPort) {
+                val key = ApplyAttempts.key(input, id, logical)
+                val stored = port.firstAttempt(key)
+                val prior = if (stored != null && stored.hasPrior) stored.prior else port.read(nodeDef.nodeId).value
+                priorMap[logical] = prior
+                port.write(key, nodeDef.nodeId, nodeDef.type, value, prior)
+            } else {
+                priorMap[logical] = port.read(nodeDef.nodeId).value
+                port.write(nodeDef.nodeId, nodeDef.type, value)
+            }
+            if (outcome.state == ApplyState.UNCONFIRMED) {
+                tryAudit(input.runId, id, logical, nodeDef.nodeId, value, true, decision.ruleId, AuditOutcome.UNCONFIRMED, outcome.cmdId)
+                throw CommandUnconfirmed(outcome.cmdId ?: "-", "OPC-UA write for node '$logical' is unconfirmed: ${outcome.detail}")
+            }
             if (!outcome.ok) {
-                tryAudit(input.runId, id, logical, nodeDef.nodeId, value, true, decision.ruleId, AuditOutcome.FAILED)
+                tryAudit(input.runId, id, logical, nodeDef.nodeId, value, true, decision.ruleId, AuditOutcome.FAILED, outcome.cmdId)
                 throw PermanentBlockFailure("OPC-UA write failed for node '$logical': ${outcome.detail}")
             }
 
             // ⑤ Audit WRITTEN
-            tryAudit(input.runId, id, logical, nodeDef.nodeId, value, true, decision.ruleId, AuditOutcome.WRITTEN)
+            tryAudit(input.runId, id, logical, nodeDef.nodeId, value, true, decision.ruleId, AuditOutcome.WRITTEN, outcome.cmdId)
         }
 
         return BlockOutput(
@@ -137,10 +149,10 @@ class OpcUaWriteBlock(
      */
     private fun tryAudit(
         runId: String, node: String, logicalNode: String, opcuaNode: String?,
-        value: String?, allowed: Boolean, ruleId: String?, outcome: AuditOutcome,
+        value: String?, allowed: Boolean, ruleId: String?, outcome: AuditOutcome, cmdId: String? = null,
     ) {
         try {
-            CommandAudit.record(runId, node, logicalNode, opcuaNode, value, allowed, ruleId, outcome)
+            CommandAudit.record(runId, node, logicalNode, opcuaNode, value, allowed, ruleId, outcome, cmdId = cmdId)
         } catch (_: java.sql.SQLException) {
             // Non-fatal: audit DB unavailable (e.g. unit test context). Outcome already proven by write gate.
         }

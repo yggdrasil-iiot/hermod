@@ -129,7 +129,8 @@ class SagaWorkflowImpl : SagaWorkflow {
                                 )
                                 val out = stub.forward(
                                     c.id, c.version,
-                                    BlockInput(rows = effectiveRows, params = node.params, namedInputs = named, failAtBlockId = input.failAtBlockId, slowMs = slow, runId = Workflow.getInfo().workflowId)
+                                    BlockInput(rows = effectiveRows, params = node.params, namedInputs = named, failAtBlockId = input.failAtBlockId, slowMs = slow, runId = Workflow.getInfo().workflowId,
+                                        executionInstanceId = input.executionInstanceId, stepId = node.nodeId)
                                 )
                                 if (c.compensation.reversibility != Reversibility.IRREVERSIBLE &&
                                     c.compensation.kind != CompensationKind.NONE) {
@@ -141,6 +142,14 @@ class SagaWorkflowImpl : SagaWorkflow {
                         nodeStates[node.nodeId] = "DONE"
                         return@function result
                     } catch (e: Exception) {
+                        // R02 C3: a step whose command is unconfirmed holds. It does not fail (so nothing compensates)
+                        // and does not resend: running the step again finds the stored attempt and only goes on once
+                        // an operator has recorded a resolution. An abort signal does not end the hold.
+                        if (isHeld(e)) {
+                            nodeStates[node.nodeId] = "HELD"
+                            Workflow.sleep(Duration.ofMillis(input.commandHoldPollMs))
+                            continue
+                        }
                         if (!input.interactive) { nodeStates[node.nodeId] = "FAILED"; throw e }  // prior behavior
                         nodeStates[node.nodeId] = "PARKED"
                         val seen = retryCount[node.nodeId] ?: 0
@@ -208,4 +217,12 @@ class SagaWorkflowImpl : SagaWorkflow {
         )
     }
 
+    private fun isHeld(e: Exception): Boolean {
+        var c: Throwable? = e
+        while (c != null) {
+            if (c is ApplicationFailure && c.type == UNCONFIRMED_TYPE) return true
+            c = c.cause
+        }
+        return false
+    }
 }

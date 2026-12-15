@@ -13,6 +13,10 @@ data class BlockInput(
     val slowMs: Long = 0,
     /** the run (workflow) this block executes within; "-" when there is no run context (unit tests). */
     val runId: String = "-",
+    /** R01 execution instance this step belongs to; null when the run carries none (CLI, unit tests). */
+    val executionInstanceId: String? = null,
+    /** the workflow node id of this step; null when there is no workflow context (unit tests). */
+    val stepId: String? = null,
 )
 data class BlockOutput(
     val rows: List<Record> = emptyList(),

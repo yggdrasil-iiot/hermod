@@ -8,7 +8,7 @@ import kotlin.test.assertEquals
 
 /**
  * Guarded: runs only when HERMOD_DB_URL is reachable (mirrors DB-touching test pattern in `:blocks`).
- * Tests that all 6 AuditOutcome tokens round-trip through the command_audit table.
+ * Tests that all 7 AuditOutcome tokens round-trip through the command_audit table.
  */
 class CommandAuditTest {
 
@@ -26,10 +26,10 @@ class CommandAuditTest {
 
     @BeforeEach fun guard() = assumeTrue(reachable(), "Postgres unreachable — skipping CommandAuditTest")
 
-    @Test fun `all 6 outcome tokens round-trip through command_audit`() {
+    @Test fun `all 7 outcome tokens round-trip through command_audit`() {
         val outcomes = AuditOutcome.entries
         assertEquals(
-            listOf("WRITTEN", "CONFIRMED", "DENIED", "EURANGE_REJECT", "FAILED", "RESTORED"),
+            listOf("WRITTEN", "CONFIRMED", "DENIED", "EURANGE_REJECT", "FAILED", "RESTORED", "UNCONFIRMED"),
             outcomes.map { it.name },
             "AuditOutcome enum order / names are a gate contract — do not rename"
         )
@@ -50,7 +50,7 @@ class CommandAuditTest {
                 ps.setString(1, runId)
                 val found = mutableListOf<String>()
                 ps.executeQuery().use { rs -> while (rs.next()) found.add(rs.getString(1)) }
-                assertEquals(outcomes.map { it.name }, found, "all 6 outcome rows must round-trip")
+                assertEquals(outcomes.map { it.name }, found, "all 7 outcome rows must round-trip")
             }
         }
     }

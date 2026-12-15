@@ -19,6 +19,8 @@ dependencies {
     implementation(libs.slf4j.simple)   // cf. :conductor-runtime — keep Logback off this module's runtime (runSim standalone process)
     testImplementation(kotlin("test"))
     testImplementation(libs.junit.jupiter)
+    testImplementation(libs.testcontainers.postgresql)   // R02 attempt store test
+    testImplementation(libs.testcontainers.junit)
     testImplementation(project(":registry"))   // for ManifestsValidateTest — test scope only; keeps main 0-registry
 }
 // Single source of truth: the repo-root model/ is the Git-canonical authority; the classpath copy

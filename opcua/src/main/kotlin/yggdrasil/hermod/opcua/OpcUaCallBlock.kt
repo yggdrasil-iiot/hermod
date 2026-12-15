@@ -1,5 +1,6 @@
 package yggdrasil.hermod.opcua
 
+import yggdrasil.hermod.opcua.ncmd.TrackedApplyPort
 import yggdrasil.hermod.sdk.*
 
 /**
@@ -52,21 +53,30 @@ class OpcUaCallBlock(
         val doneNodeId    = model.activate.doneNode.nodeId
         val doneClear     = DoneClearMode.fromToken(model.activate.doneClear) ?: DoneClearMode.ON_RELEASE
 
-        val outcome = effectiveApply.call(commandNodeId, doneNodeId, timeoutMs = 30_000L, doneClear = doneClear)
+        val port = effectiveApply
+        val outcome = if (port is TrackedApplyPort) {
+            port.call(ApplyAttempts.key(input, id, "activate"), commandNodeId, doneNodeId, 30_000L, doneClear)
+        } else {
+            port.call(commandNodeId, doneNodeId, timeoutMs = 30_000L, doneClear = doneClear)
+        }
+        if (outcome.state == ApplyState.UNCONFIRMED) {
+            tryAudit(input.runId, id, "activate", commandNodeId, null, true, null, AuditOutcome.UNCONFIRMED, outcome.cmdId)
+            throw CommandUnconfirmed(outcome.cmdId ?: "-", "OPC-UA activate is unconfirmed: ${outcome.detail}")
+        }
         if (!outcome.ok) {
-            tryAudit(input.runId, id, "activate", commandNodeId, null, true, null, AuditOutcome.FAILED)
+            tryAudit(input.runId, id, "activate", commandNodeId, null, true, null, AuditOutcome.FAILED, outcome.cmdId)
             throw PermanentBlockFailure("OPC-UA activate failed: ${outcome.detail}")
         }
-        tryAudit(input.runId, id, "activate", commandNodeId, null, true, null, AuditOutcome.CONFIRMED)
+        tryAudit(input.runId, id, "activate", commandNodeId, null, true, null, AuditOutcome.CONFIRMED, outcome.cmdId)
         return BlockOutput(rows = input.rows)
     }
 
     private fun tryAudit(
         runId: String, node: String, logicalNode: String, opcuaNode: String?,
-        value: String?, allowed: Boolean, ruleId: String?, outcome: AuditOutcome,
+        value: String?, allowed: Boolean, ruleId: String?, outcome: AuditOutcome, cmdId: String? = null,
     ) {
         try {
-            CommandAudit.record(runId, node, logicalNode, opcuaNode, value, allowed, ruleId, outcome)
+            CommandAudit.record(runId, node, logicalNode, opcuaNode, value, allowed, ruleId, outcome, cmdId = cmdId)
         } catch (_: java.sql.SQLException) {
             // Non-fatal: audit DB unavailable (unit test context). Outcome proven by rising-edge confirm.
         }

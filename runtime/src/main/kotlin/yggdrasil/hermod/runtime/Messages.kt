@@ -22,6 +22,8 @@ data class WorkflowInput(
     val interactive: Boolean = false,
     /** R01: the execution instance this start belongs to (issued by the control plane; null from the CLI). */
     val executionInstanceId: String? = null,
+    /** R02 C3: how long a step held on an unconfirmed command waits before it looks for a resolution again. */
+    val commandHoldPollMs: Long = 30_000,
 )
 
 data class WorkflowOutput(

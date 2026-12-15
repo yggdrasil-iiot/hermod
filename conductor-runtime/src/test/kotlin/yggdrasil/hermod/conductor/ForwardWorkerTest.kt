@@ -230,4 +230,22 @@ class ForwardWorkerTest {
         assertEquals(false, ran)
         assertEquals(0, DbTestSupport.count("comp_ledger", "workflow_id = 'wf-fw-no-ei'"))
     }
+
+    // R02 C3: an unconfirmed command holds the task IN_PROGRESS (no failure, so no failureWorkflow), with no ledger row.
+    @Test
+    fun `unconfirmed command holds the task in progress and writes no ledger row`() {
+        val held = object : Block {
+            override val id = "db.upsert"
+            override fun forward(input: BlockInput): BlockOutput {
+                assertEquals("wf-fw-held", input.executionInstanceId); assertEquals("n-held", input.stepId)
+                throw yggdrasil.hermod.sdk.CommandUnconfirmed("cmd-9", "unconfirmed")
+            }
+            override fun compensate(boundState: Map<String, String>, ctx: CompensationContext) = CompensationAction("RESTORE", "x")
+        }
+        val worker = ForwardWorker(blockId = "db.upsert", registry = registry, ledger = ledger, resolveHandler = { _, _ -> held })
+        val result = worker.execute(makeTask(workflowId = "wf-fw-held", nodeId = "n-held"))
+        assertEquals(TaskResult.Status.IN_PROGRESS, result.status)
+        assertEquals(1L, result.callbackAfterSeconds)
+        assertEquals(0, DbTestSupport.count("comp_ledger", "workflow_id = 'wf-fw-held'"))
+    }
 }

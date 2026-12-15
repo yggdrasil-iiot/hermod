@@ -11,6 +11,7 @@ import yggdrasil.hermod.registry.Resolution
 import yggdrasil.hermod.sdk.Block
 import yggdrasil.hermod.sdk.BlockInput
 import yggdrasil.hermod.sdk.PermanentBlockFailure
+import yggdrasil.hermod.sdk.CommandUnconfirmed
 import yggdrasil.hermod.sdk.Record
 
 /**
@@ -33,6 +34,8 @@ class ForwardWorker(
     private val registry: Registry,
     private val ledger: CompLedger,
     private val resolveHandler: (String, String) -> Block = HandlerRegistry(registry)::get,
+    /** R02 C3: seconds before Conductor hands a held task back; must stay below the task's responseTimeoutSeconds. */
+    private val holdCallbackSeconds: Long = 1,
 ) : Worker {
 
     override fun getTaskDefName(): String = blockId
@@ -80,7 +83,8 @@ class ForwardWorker(
 
         return try {
             println("[conductor] forward $blockId")
-            val out = block.forward(BlockInput(rows = rows, namedInputs = namedInputs, failAtBlockId = failAtBlockId, slowMs = slowMs, runId = task.workflowInstanceId))
+            val out = block.forward(BlockInput(rows = rows, namedInputs = namedInputs, failAtBlockId = failAtBlockId, slowMs = slowMs, runId = task.workflowInstanceId,
+                executionInstanceId = executionInstanceId, stepId = nodeId))
 
             // Append to ledger if compensable (before reporting completion for crash safety)
             if (compensable) {
@@ -97,6 +101,15 @@ class ForwardWorker(
         } catch (e: PermanentBlockFailure) {
             result.status = TaskResult.Status.FAILED_WITH_TERMINAL_ERROR
             result.reasonForIncompletion = e.message ?: "PermanentBlockFailure"
+            result
+        } catch (e: CommandUnconfirmed) {
+            // R02 C3: hold the step. IN_PROGRESS keeps the task open (no failure, so the failureWorkflow does not
+            // compensate); Conductor hands it back after the callback and the re-run finds the stored attempt and
+            // sends nothing until an operator records a resolution.
+            println("[conductor] hold $blockId: ${e.message}")
+            result.status = TaskResult.Status.IN_PROGRESS
+            result.callbackAfterSeconds = holdCallbackSeconds
+            result.log("held: command ${e.cmdId} is unconfirmed")
             result
         }
     }
