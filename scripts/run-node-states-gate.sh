@@ -109,7 +109,7 @@ grep "\[worker\] bound workflow diamond@1.0.0" "$WORKER_LOG" | head -1
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== Assert 1: success run -> every node (src,b,c,join,sink) reaches DONE ====="
 RUN_ID="ns-success-1"
-curl -fsS -X POST "$API/api/workflows/diamond/1.0.0/run" -H 'Content-Type: application/json' \
+curl -fsS -X POST "$API/api/workflows/diamond/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' \
   -d "{\"runId\":\"$RUN_ID\",\"slowMs\":600}" >/dev/null || fail "run diamond (success) failed (http)"
 curl -fsS "$API/api/runs/$RUN_ID?wait=true" | grep -q '"completed":true' || fail "run not completed"
 NODES=$(curl -fsS "$API/api/runs/$RUN_ID/nodes")
@@ -143,7 +143,7 @@ echo "[GATE] worker poll-bound diamond-comp@1.0.0:"
 grep "\[worker\] bound workflow diamond-comp@1.0.0" "$WORKER_LOG" | head -1
 
 RUN_ID2="ns-fail-1"
-curl -fsS -X POST "$API/api/workflows/diamond-comp/1.0.0/run" -H 'Content-Type: application/json' \
+curl -fsS -X POST "$API/api/workflows/diamond-comp/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' \
   -d "{\"runId\":\"$RUN_ID2\",\"failAtBlockId\":\"notify.email\"}" >/dev/null || fail "run diamond-comp (fail) failed (http)"
 curl -fsS "$API/api/runs/$RUN_ID2?wait=true" | grep -q '"completed":false' || fail "failing run reported completed"
 NODES2=$(curl -fsS "$API/api/runs/$RUN_ID2/nodes")
@@ -156,7 +156,7 @@ echo "[GATE] Assert 2 OK: sink FAILED + b COMPENSATED"
 echo "[GATE] ===== Assert 3: live (non-terminal) snapshot observed mid-run ====="
 # Timing-tolerant: slowMs widens the window so we can catch a RUNNING/PENDING node before terminal.
 RUN_ID3="ns-live-1"
-curl -fsS -X POST "$API/api/workflows/diamond/1.0.0/run" -H 'Content-Type: application/json' \
+curl -fsS -X POST "$API/api/workflows/diamond/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' \
   -d "{\"runId\":\"$RUN_ID3\",\"slowMs\":1500}" >/dev/null || fail "run diamond (live) failed (http)"
 SAW_LIVE=0
 for i in $(seq 1 20); do

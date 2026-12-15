@@ -184,7 +184,7 @@ echo "[GATE] T2 OK: corrective SafeHold governed ALLOW; HOLD audit recorded; poi
 echo "[GATE] ===== T3: human-gated ot-safe-hold saga issues the governed command; field responds ====="
 psql_q "TRUNCATE command_audit" >/dev/null      # clear so the T3 CONFIRMED count + T5 untouched-check are affirmative
 RUN_T3="hold-t3-$$"
-curl -fsS -X POST "$API/api/workflows/ot-safe-hold/1.0.0/run" -H 'Content-Type: application/json' -d "{\"runId\":\"$RUN_T3\"}" >/dev/null || fail "T3 start failed"
+curl -fsS -X POST "$API/api/workflows/ot-safe-hold/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' -d "{\"runId\":\"$RUN_T3\"}" >/dev/null || fail "T3 start failed"
 # The IRREVERSIBLE human gate records AWAITING_APPROVAL while parked (SagaWorkflowImpl.kt:75, legibility fix
 # 9d1fd34); "RUNNING" only appears briefly AFTER approval. Tolerate both, mirroring the scenario gate.
 wait_node "$RUN_T3" safeHoldCall "(RUNNING|AWAITING_APPROVAL)" || fail "T3 never reached the human gate (safeHoldCall AWAITING_APPROVAL)"

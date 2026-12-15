@@ -112,7 +112,7 @@ grep "\[worker\] bound workflow diamond@1.0.0" "$WORKER_LOG" | head -1
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== Assert 1: a successful run is recorded in run_index AND listed by GET /api/runs ====="
 RUN_OK="console-ok-1"
-curl -fsS -X POST "$API/api/workflows/diamond/1.0.0/run" -H 'Content-Type: application/json' \
+curl -fsS -X POST "$API/api/workflows/diamond/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' \
   -d "{\"runId\":\"$RUN_OK\",\"slowMs\":600}" >/dev/null || fail "run diamond (success) failed (http)"
 curl -fsS "$API/api/runs/$RUN_OK?wait=true" | grep -q '"completed":true' || fail "ok run not completed"
 # persisted in the table
@@ -156,7 +156,7 @@ sleep "$SLEEP_S"
 grep -q "\[worker\] bound workflow diamond-comp@1.0.0" "$WORKER_LOG" || fail "worker did not poll-bind diamond-comp@1.0.0"
 
 RUN_FAIL="console-fail-1"
-curl -fsS -X POST "$API/api/workflows/diamond-comp/1.0.0/run" -H 'Content-Type: application/json' \
+curl -fsS -X POST "$API/api/workflows/diamond-comp/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' \
   -d "{\"runId\":\"$RUN_FAIL\",\"failAtBlockId\":\"notify.email\"}" >/dev/null || fail "run diamond-comp (fail) failed (http)"
 curl -fsS "$API/api/runs/$RUN_FAIL?wait=true" | grep -q '"completed":false' || fail "failing run reported completed"
 ROWS2=$(psql_q "SELECT count(*) FROM run_index WHERE run_id='$RUN_FAIL'")

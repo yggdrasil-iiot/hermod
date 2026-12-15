@@ -12,36 +12,41 @@ data class CompTimelineRow(
 )
 
 /**
- * Externalizes saga state Conductor's failureWorkflow cannot carry. Keyed by (MAIN workflow id, node id) —
- * exactly one row per compensable node per run, so parallel branches (even sharing a blockId) never collide.
+ * Externalizes saga state Conductor's failureWorkflow cannot carry. Keyed by (execution instance id, node id)
+ * (R01 D10): exactly one row per compensable node per execution, so parallel branches (even sharing a blockId)
+ * never collide, and a full re-run under the same Conductor workflowId writes its own rows next to the earlier
+ * execution's instead of replacing them. The workflow id is kept on each row for diagnosis only.
  * Constructor: [conn] returns a fresh Connection per call (closed via use {}).
  */
 class CompLedger(private val conn: () -> Connection) {
     private val mapper = ObjectMapper().registerKotlinModule()
 
-    fun append(workflowId: String, nodeId: String, blockId: String, version: String, boundState: Map<String, String>) =
-        conn().use { c ->
-            c.prepareStatement(
-                "INSERT INTO comp_ledger(workflow_id, node_id, block_id, version, bound_state) " +
-                    "VALUES (?, ?, ?, ?, ?::jsonb) ON CONFLICT (workflow_id, node_id) DO NOTHING"
-            ).use { ps ->
-                ps.setString(1, workflowId)
-                ps.setString(2, nodeId)
-                ps.setString(3, blockId)
-                ps.setString(4, version)
-                ps.setString(5, mapper.writeValueAsString(boundState))
-                ps.executeUpdate()
-            }
+    fun append(
+        executionInstanceId: String, workflowId: String, nodeId: String,
+        blockId: String, version: String, boundState: Map<String, String>,
+    ) = conn().use { c ->
+        c.prepareStatement(
+            "INSERT INTO comp_ledger(execution_instance_id, workflow_id, node_id, block_id, version, bound_state) " +
+                "VALUES (?, ?, ?, ?, ?, ?::jsonb) ON CONFLICT (execution_instance_id, node_id) DO NOTHING"
+        ).use { ps ->
+            ps.setString(1, executionInstanceId)
+            ps.setString(2, workflowId)
+            ps.setString(3, nodeId)
+            ps.setString(4, blockId)
+            ps.setString(5, version)
+            ps.setString(6, mapper.writeValueAsString(boundState))
+            ps.executeUpdate()
         }
+    }
 
-    /** The uncompensated row for (workflowId, nodeId), or null if none / already compensated. */
-    fun readForCompensation(workflowId: String, nodeId: String): LedgerRow? =
+    /** The uncompensated row for (executionInstanceId, nodeId), or null if none / already compensated. */
+    fun readForCompensation(executionInstanceId: String, nodeId: String): LedgerRow? =
         conn().use { c ->
             c.prepareStatement(
                 "SELECT node_id, block_id, version, bound_state FROM comp_ledger " +
-                    "WHERE workflow_id = ? AND node_id = ? AND NOT compensated"
+                    "WHERE execution_instance_id = ? AND node_id = ? AND NOT compensated"
             ).use { ps ->
-                ps.setString(1, workflowId)
+                ps.setString(1, executionInstanceId)
                 ps.setString(2, nodeId)
                 ps.executeQuery().use { rs ->
                     if (!rs.next()) null
@@ -56,29 +61,30 @@ class CompLedger(private val conn: () -> Connection) {
             }
         }
 
-    /** Mark (workflow,node) compensated with its outcome + time, assigning the next reverse-topo idx.
+    /** Mark (execution, node) compensated with its outcome + time, assigning the execution's next reverse-topo idx.
      *  Conductor runs compensate tasks sequentially per failureWorkflow, so MAX(idx)+1 is race-free. */
-    fun recordResult(workflowId: String, nodeId: String, outcome: String, atMillis: Long) =
+    fun recordResult(executionInstanceId: String, nodeId: String, outcome: String, atMillis: Long) =
         conn().use { c ->
             c.prepareStatement(
                 "UPDATE comp_ledger SET compensated = true, outcome = ?, at_millis = ?, " +
-                    "idx = (SELECT COALESCE(MAX(idx), -1) + 1 FROM comp_ledger WHERE workflow_id = ? AND idx IS NOT NULL) " +
-                    "WHERE workflow_id = ? AND node_id = ?"
+                    "idx = (SELECT COALESCE(MAX(idx), -1) + 1 FROM comp_ledger " +
+                    "WHERE execution_instance_id = ? AND idx IS NOT NULL) " +
+                    "WHERE execution_instance_id = ? AND node_id = ?"
             ).use { ps ->
                 ps.setString(1, outcome); ps.setLong(2, atMillis)
-                ps.setString(3, workflowId); ps.setString(4, workflowId); ps.setString(5, nodeId)
+                ps.setString(3, executionInstanceId); ps.setString(4, executionInstanceId); ps.setString(5, nodeId)
                 ps.executeUpdate()
             }
         }
 
-    /** Ordered compensation results for the failed MAIN run (reverse-topo). Best-effort: [] if none. */
-    fun readTimeline(workflowId: String): List<CompTimelineRow> =
+    /** Ordered compensation results of one execution (reverse-topo). Best-effort: [] if none. */
+    fun readTimeline(executionInstanceId: String): List<CompTimelineRow> =
         conn().use { c ->
             c.prepareStatement(
                 "SELECT idx, node_id, block_id, version, outcome, at_millis FROM comp_ledger " +
-                    "WHERE workflow_id = ? AND compensated ORDER BY idx"
+                    "WHERE execution_instance_id = ? AND compensated ORDER BY idx"
             ).use { ps ->
-                ps.setString(1, workflowId)
+                ps.setString(1, executionInstanceId)
                 ps.executeQuery().use { rs ->
                     buildList {
                         while (rs.next()) add(
@@ -91,16 +97,14 @@ class CompLedger(private val conn: () -> Connection) {
         }
 
     /**
-     * Discard this workflow's compensation ledger. v0.6d Conductor retry re-runs reusing the SAME workflowId,
-     * so the failed attempt's rows would otherwise linger and make a clean re-run look compensated. Called on
-     * retry before the re-run; the re-run repopulates the ledger as its forward steps execute.
+     * Brings an existing comp_ledger to the R01 shape without losing rows (R01 D9): rows written before R01 get
+     * execution instance id `legacy:<workflow_id>` and stay out of every new execution. Idempotent; creates the
+     * table when it is missing. app/schema.sql still drops and recreates the table, for an empty test database only.
      */
-    fun clearForWorkflow(workflowId: String) =
-        conn().use { c ->
-            c.prepareStatement("DELETE FROM comp_ledger WHERE workflow_id = ?").use { ps ->
-                ps.setString(1, workflowId); ps.executeUpdate()
-            }
-        }
+    fun migrate() = conn().use { c ->
+        val sql = javaClass.getResourceAsStream("/comp-ledger-r01.sql")!!.bufferedReader().readText()
+        c.createStatement().use { it.execute(sql) }
+    }
 
     /** Test-only: is a compensate-phase fault armed for this block? Missing fault_inject table -> false. */
     fun isCompensateFaultArmed(blockId: String): Boolean =
@@ -112,4 +116,12 @@ class CompLedger(private val conn: () -> Connection) {
                 }
             }
         }.getOrDefault(false)
+
+    companion object {
+        /** The execution instance id R01 D9 gives a run that started before R01 (its input carries none). */
+        fun legacyInstanceId(workflowId: String) = "legacy:$workflowId"
+
+        /** The workflow input key that carries the execution instance id into every Conductor task (R01 D10). */
+        const val INPUT_KEY = "executionInstanceId"
+    }
 }

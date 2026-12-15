@@ -9,7 +9,9 @@ export async function startRun(
   request: APIRequestContext,
   opts: { runId: string; engine?: "temporal" | "conductor"; failAtBlockId?: string; slowMs?: number; interactive?: boolean },
 ): Promise<string> {
-  const res = await request.post(`${API}/api/workflows/ot-recipe-apply/1.0.0/run`, { data: opts });
+  const res = await request.post(`${API}/api/workflows/ot-recipe-apply/1.0.0/run`, {
+    data: opts, headers: { "Idempotency-Key": `e2e-${opts.runId}-${Date.now()}` },   // R01 D5
+  });
   if (!res.ok()) throw new Error(`startRun ${res.status()} ${await res.text()}`);
   return (await res.json()).runId ?? opts.runId;
 }

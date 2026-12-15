@@ -20,6 +20,8 @@ data class WorkflowInput(
     /** v0.4b: when true, a node that exhausts its retries PARKS for an operator decision (retry/abort)
      *  instead of auto-compensating. Default false preserves the fire-and-forget auto-compensate path. */
     val interactive: Boolean = false,
+    /** R01: the execution instance this start belongs to (issued by the control plane; null from the CLI). */
+    val executionInstanceId: String? = null,
 )
 
 data class WorkflowOutput(

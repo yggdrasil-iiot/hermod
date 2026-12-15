@@ -39,6 +39,15 @@ class RegistryConfig {
 
     @Bean fun runStore(ds: HikariDataSource): RunStore = RunStore { ds.connection }
 
+    // R01: execution instances. The stream comes from HERMOD_STREAM_REGISTRY; a bad file stops startup, no file
+    // means no stream (instances are issued without a runGeneration and without the one-active rule).
+    @Bean fun executionLedger(ds: HikariDataSource): yggdrasil.hermod.registry.ExecutionLedger {
+        val stream = yggdrasil.hermod.registry.StreamRegistry.fromEnv()
+        log.info("execution instances: {}", stream?.let { "stream ${it.streamId} (${it.equipmentRef})" }
+            ?: "no stream registry (${yggdrasil.hermod.registry.StreamRegistry.ENV} unset): no runGeneration")
+        return yggdrasil.hermod.registry.ExecutionLedger({ ds.connection }, stream?.streamId)
+    }
+
     @Bean fun fsmDeploymentStore(ds: HikariDataSource): yggdrasil.hermod.registry.FsmDeploymentStore = yggdrasil.hermod.registry.FsmDeploymentStore { ds.connection }
 
     @Bean fun driftStore(ds: HikariDataSource): yggdrasil.hermod.registry.DriftStore = yggdrasil.hermod.registry.DriftStore { ds.connection }

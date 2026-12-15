@@ -53,20 +53,7 @@ class CompensateWorkerTest {
         @JvmStatic
         fun setup() {
             DbTestSupport.override(postgres.jdbcUrl, postgres.username, postgres.password)
-            DbTestSupport.exec("""
-                CREATE TABLE IF NOT EXISTS comp_ledger (
-                  workflow_id text    NOT NULL,
-                  node_id     text    NOT NULL,
-                  block_id    text    NOT NULL,
-                  version     text    NOT NULL,
-                  bound_state jsonb   NOT NULL,
-                  compensated boolean NOT NULL DEFAULT false,
-                  outcome     text,
-                  at_millis   bigint,
-                  idx         int,
-                  PRIMARY KEY (workflow_id, node_id)
-                )
-            """.trimIndent())
+            CompLedger { Db.connect() }.migrate()   // R01 table shape
 
             val builtinContracts = listOf("db.read", "transform.map", "db.upsert", "notify.email", "actuate")
                 .associate { id ->
@@ -101,6 +88,7 @@ class CompensateWorkerTest {
                 "_blockId" to blockId,
                 "_pinnedVersion" to version,
                 "_nodeId" to nodeId,
+                "_executionInstanceId" to failedWorkflowId,   // tests use the workflow id as the execution id
             )
             return t
         }
@@ -111,7 +99,7 @@ class CompensateWorkerTest {
         // Seed ledger with a compensable row
         val wfId = "wf-comp-test-1"
         val boundState = mapOf("insertedIds" to "[\"row-a\"]")
-        ledger.append(wfId, "n-comp", "db.upsert", "1.2.0", boundState)
+        ledger.append(wfId, wfId, "n-comp", "db.upsert", "1.2.0", boundState)
         compensateCalled = false; compensateCalledWithBoundState = null
         val worker = CompensateWorker(registry = registry, ledger = ledger, resolveHandler = { _, _ -> spyBlock })
         val result = worker.execute(makeCompensateTask(failedWorkflowId = wfId, nodeId = "n-comp"))
@@ -137,8 +125,8 @@ class CompensateWorkerTest {
     @Test
     fun `compensate for node c leaves node b (same blockId) untouched`() {
         val wfId = "wf-comp-same-block"
-        ledger.append(wfId, "b", "db.upsert", "1.2.0", mapOf("insertedIds" to "[\"r1\"]"))
-        ledger.append(wfId, "c", "db.upsert", "1.2.0", mapOf("insertedIds" to "[\"r2\"]"))
+        ledger.append(wfId, wfId, "b", "db.upsert", "1.2.0", mapOf("insertedIds" to "[\"r1\"]"))
+        ledger.append(wfId, wfId, "c", "db.upsert", "1.2.0", mapOf("insertedIds" to "[\"r2\"]"))
         compensateCalled = false; compensateCalledWithBoundState = null
         val worker = CompensateWorker(registry = registry, ledger = ledger, resolveHandler = { _, _ -> spyBlock })
         val result = worker.execute(makeCompensateTask(failedWorkflowId = wfId, nodeId = "c"))
@@ -151,7 +139,7 @@ class CompensateWorkerTest {
     @Test
     fun `compensate failure records FAILED outcome and still returns COMPLETED (best-effort continue)`() {
         val wfId = "wf-comp-failed-1"
-        ledger.append(wfId, "n-fail", "db.upsert", "1.2.0", mapOf("insertedIds" to "[\"x\"]"))
+        ledger.append(wfId, wfId, "n-fail", "db.upsert", "1.2.0", mapOf("insertedIds" to "[\"x\"]"))
         val throwingBlock = object : Block {
             override val id = "db.upsert"
             override fun forward(input: BlockInput) = BlockOutput(rows = emptyList(), boundState = emptyMap())
@@ -163,5 +151,34 @@ class CompensateWorkerTest {
         assertEquals(TaskResult.Status.COMPLETED, result.status)      // best-effort: chain continues
         val t = ledger.readTimeline(wfId)
         assertEquals(1, t.size); assertEquals("FAILED", t[0].outcome); assertEquals("n-fail", t[0].nodeId)
+    }
+
+    // R01 D9: a run started before R01 has no execution instance id in its input; its rows were migrated under the
+    // legacy id, which is what the compensation then reads.
+    @Test
+    fun `compensate without executionInstanceId reads the legacy rows of the failed workflow`() {
+        val wfId = "wf-comp-legacy"
+        ledger.append(CompLedger.legacyInstanceId(wfId), wfId, "n-comp", "db.upsert", "1.2.0", mapOf("insertedIds" to "[\"old\"]"))
+        compensateCalled = false; compensateCalledWithBoundState = null
+        val worker = CompensateWorker(registry = registry, ledger = ledger, resolveHandler = { _, _ -> spyBlock })
+        val task = makeCompensateTask(failedWorkflowId = wfId).apply { inputData.remove("_executionInstanceId") }
+        assertEquals(TaskResult.Status.COMPLETED, worker.execute(task).status)
+        assertEquals(mapOf("insertedIds" to "[\"old\"]"), compensateCalledWithBoundState)
+        assertNull(ledger.readForCompensation(CompLedger.legacyInstanceId(wfId), "n-comp"))
+    }
+
+    // R01 D10: the compensation of execution A leaves execution B's rows (same workflowId and node) alone.
+    @Test
+    fun `compensate touches only the failed execution's rows`() {
+        val wfId = "wf-comp-two"
+        ledger.append("ei-a", wfId, "n-comp", "db.upsert", "1.2.0", mapOf("run" to "A"))
+        ledger.append("ei-b", wfId, "n-comp", "db.upsert", "1.2.0", mapOf("run" to "B"))
+        compensateCalledWithBoundState = null
+        val worker = CompensateWorker(registry = registry, ledger = ledger, resolveHandler = { _, _ -> spyBlock })
+        val task = makeCompensateTask(failedWorkflowId = wfId).apply { inputData["_executionInstanceId"] = "ei-a" }
+        worker.execute(task)
+        assertEquals(mapOf("run" to "A"), compensateCalledWithBoundState)
+        assertNull(ledger.readForCompensation("ei-a", "n-comp"))
+        assertNotNull(ledger.readForCompensation("ei-b", "n-comp"))
     }
 }

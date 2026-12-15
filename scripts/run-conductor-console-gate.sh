@@ -149,7 +149,7 @@ SAVE_F=$(curl -s -o "$WORK/save_cforward.json" -w '%{http_code}' -X POST "$API/a
 echo "[GATE] save cforward@1.0.0 http=$SAVE_F body=$(cat "$WORK/save_cforward.json")"
 [ "$SAVE_F" = "200" ] || fail "save cforward@1.0.0 expected 200, got $SAVE_F"
 
-RUN_F=$(curl -s -o "$WORK/run_cforward.json" -w '%{http_code}' -X POST "$API/api/workflows/cforward/1.0.0/run" -H 'Content-Type: application/json' --data-binary '{"engine":"conductor"}')
+RUN_F=$(curl -s -o "$WORK/run_cforward.json" -w '%{http_code}' -X POST "$API/api/workflows/cforward/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' --data-binary '{"engine":"conductor"}')
 echo "[GATE] run cforward {engine:conductor} http=$RUN_F body=$(cat "$WORK/run_cforward.json")"
 [ "$RUN_F" = "200" ] || fail "run cforward (conductor) expected 200, got $RUN_F; body=$(cat "$WORK/run_cforward.json")"
 CFWD_ID=$(python - "$WORK/run_cforward.json" <<'PY'
@@ -206,7 +206,7 @@ SAVE_G=$(curl -s -o "$WORK/save_gated.json" -w '%{http_code}' -X POST "$API/api/
 echo "[GATE] save gated@1.0.0 http=$SAVE_G body=$(cat "$WORK/save_gated.json")"
 [ "$SAVE_G" = "200" ] || fail "save gated@1.0.0 expected 200, got $SAVE_G"
 
-RUN_G=$(curl -s -o "$WORK/run_gated.json" -w '%{http_code}' -X POST "$API/api/workflows/gated/1.0.0/run" -H 'Content-Type: application/json' --data-binary '{"engine":"conductor"}')
+RUN_G=$(curl -s -o "$WORK/run_gated.json" -w '%{http_code}' -X POST "$API/api/workflows/gated/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' --data-binary '{"engine":"conductor"}')
 echo "[GATE] run gated {engine:conductor} http=$RUN_G body=$(cat "$WORK/run_gated.json")"
 [ "$RUN_G" = "200" ] || fail "run gated (conductor) expected 200, got $RUN_G; body=$(cat "$WORK/run_gated.json")"
 GATED_ID=$(python - "$WORK/run_gated.json" <<'PY'
@@ -256,7 +256,7 @@ echo "[GATE] sleeping ${SLEEP_S}s for the temporal worker to poll-bind diamond@1
 sleep "$SLEEP_S"
 grep -q "\[worker\] bound workflow diamond@1.0.0" "$TWORKER_LOG" || fail "temporal worker did not poll-bind diamond@1.0.0"
 
-RUN_T=$(curl -s -o "$WORK/run_temporal.json" -w '%{http_code}' -X POST "$API/api/workflows/diamond/1.0.0/run" -H 'Content-Type: application/json' --data-binary '{"runId":"cgate-temporal-1","engine":"temporal"}')
+RUN_T=$(curl -s -o "$WORK/run_temporal.json" -w '%{http_code}' -X POST "$API/api/workflows/diamond/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' --data-binary '{"runId":"cgate-temporal-1","engine":"temporal"}')
 echo "[GATE] run diamond {engine:temporal} http=$RUN_T body=$(cat "$WORK/run_temporal.json")"
 [ "$RUN_T" = "200" ] || fail "run diamond (temporal) expected 200, got $RUN_T"
 TEMP_ID=$(python - "$WORK/run_temporal.json" <<'PY'

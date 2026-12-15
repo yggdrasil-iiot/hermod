@@ -139,7 +139,7 @@ echo "[GATE] save ot-recipe-apply@1.0.0 http=$SAVE_R body=$(cat "$WORK/save_reci
 
 # ===========================================================================
 echo "[GATE] ===== Assert T1: ordered COMPENSATED timeline (reverse-topo [interlockAck, recordPlan]) ====="
-RUN_T1=$(curl -s -o "$WORK/run_t1.json" -w '%{http_code}' -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" -H 'Content-Type: application/json' --data-binary '{"engine":"conductor","failAtBlockId":"transform.map"}')
+RUN_T1=$(curl -s -o "$WORK/run_t1.json" -w '%{http_code}' -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' --data-binary '{"engine":"conductor","failAtBlockId":"transform.map"}')
 echo "[GATE] run T1 {engine:conductor, failAtBlockId:transform.map} http=$RUN_T1 body=$(cat "$WORK/run_t1.json")"
 [ "$RUN_T1" = "200" ] || fail "run T1 (conductor) expected 200, got $RUN_T1; body=$(cat "$WORK/run_t1.json")"
 RUNID=$(python - "$WORK/run_t1.json" <<'PY'
@@ -174,7 +174,7 @@ echo "[GATE] assert T1 PASS"
 # ===========================================================================
 echo "[GATE] ===== Assert T2: COMP_FAILED best-effort — a failed compensate step is FAILED and the unwind continues ====="
 psql_q "INSERT INTO fault_inject(block_id,phase) VALUES ('notify.email','compensate') ON CONFLICT DO NOTHING" >/dev/null
-RUN_T2=$(curl -s -o "$WORK/run_t2.json" -w '%{http_code}' -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" -H 'Content-Type: application/json' --data-binary '{"engine":"conductor","failAtBlockId":"transform.map"}')
+RUN_T2=$(curl -s -o "$WORK/run_t2.json" -w '%{http_code}' -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' --data-binary '{"engine":"conductor","failAtBlockId":"transform.map"}')
 echo "[GATE] run T2 {engine:conductor, failAtBlockId:transform.map} http=$RUN_T2 body=$(cat "$WORK/run_t2.json")"
 [ "$RUN_T2" = "200" ] || fail "run T2 (conductor) expected 200, got $RUN_T2; body=$(cat "$WORK/run_t2.json")"
 RUNID2=$(python - "$WORK/run_t2.json" <<'PY'

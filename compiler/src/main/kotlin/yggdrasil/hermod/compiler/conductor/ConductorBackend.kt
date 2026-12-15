@@ -98,6 +98,8 @@ object ConductorBackend {
                 "_pinnedVersion" to n.contract.version,
                 "_outputName" to outputName,
                 "_nodeId" to n.nodeId,
+                // R01 D10: the execution instance the ledger rows belong to (a full re-run replaces it).
+                "_executionInstanceId" to "\${workflow.input.executionInstanceId}",
                 "_failAtBlockId" to "\${workflow.input._failAtBlockId}",
                 "_slowMs" to "\${workflow.input._slowMs}",
                 "_slowAtBlockId" to "\${workflow.input._slowAtBlockId}",
@@ -120,6 +122,9 @@ object ConductorBackend {
                     "_nodeId" to n.nodeId,
                     "_pinnedVersion" to n.contract.version,
                     "_failedWorkflowId" to "\${workflow.input.workflowId}",
+                    // Conductor 3.15 copies the failed run's input into the failureWorkflow input, so this is the
+                    // failed execution's id; an abort dispatch passes it explicitly (ConductorStarter).
+                    "_executionInstanceId" to "\${workflow.input.executionInstanceId}",
                 ),
             )
         }

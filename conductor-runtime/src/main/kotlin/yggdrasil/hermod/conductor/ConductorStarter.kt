@@ -17,6 +17,21 @@ import com.netflix.conductor.common.run.Workflow
 internal val TEST_HOOK_KEYS = setOf("_failAtBlockId", "_slowMs", "_slowAtBlockId")
 internal fun stripTestHooks(input: Map<String, Any?>): Map<String, Any?> = input - TEST_HOOK_KEYS
 
+/** A full re-run was not sent because its execution instance id failed the R01 D10 check. */
+class RerunRefused(reason: String) : IllegalStateException(reason)
+
+/**
+ * The input a full re-run sends (R01 D10): the original input without the test-only hooks, other business input
+ * unchanged, and `executionInstanceId` replaced by the new execution's id. Refuses (nothing is sent) when the new
+ * id is blank or equals the id the run already carries, so a re-run can never write under the earlier execution.
+ */
+fun rerunInput(original: Map<String, Any?>, executionInstanceId: String): Map<String, Any?> {
+    if (executionInstanceId.isBlank()) throw RerunRefused("missing executionInstanceId for the re-run")
+    val previous = original[CompLedger.INPUT_KEY] as? String
+    if (previous == executionInstanceId) throw RerunRefused("re-run would reuse the earlier execution's id $previous")
+    return stripTestHooks(original) + (CompLedger.INPUT_KEY to executionInstanceId)
+}
+
 /**
  * Start / poll / human-gate a Conductor workflow over the REST clients.
  *
@@ -29,13 +44,29 @@ class ConductorStarter(client: ConductorClient) {
     private val workflows = WorkflowClient(client)
     private val tasks = TaskClient(client)
 
+    /** Starts [name]; the execution instance id in [input], when present, is also the correlation id (R01 D3). */
     fun start(name: String, input: Map<String, Any?>, version: Int = 1): String {
         val req = StartWorkflowRequest()
             .withName(name)
             .withVersion(version)
             .withInput(input)
+        (input[CompLedger.INPUT_KEY] as? String)?.let { req.correlationId = it }
         return workflows.startWorkflow(req)
     }
+
+    /**
+     * The workflow started for [executionInstanceId], found by correlation id, or null. Used to recover a start
+     * whose answer was lost (R01 D3). The search index is eventually consistent, so a very recent start may not
+     * show yet; callers only recover a start after a quiet period.
+     */
+    fun findByExecutionInstance(name: String, executionInstanceId: String): String? =
+        workflows.searchV2(0, 5, "startTime:DESC", "*", "workflowType=\"$name\" AND correlationId=\"$executionInstanceId\"")
+            .results.map { it.workflowId }
+            .firstOrNull { id -> workflows.getWorkflow(id, false).input?.get(CompLedger.INPUT_KEY) == executionInstanceId }
+
+    /** The execution instance id the run currently carries in its input, or null (a run started before R01). */
+    fun executionInstanceOf(workflowId: String): String? =
+        (workflows.getWorkflow(workflowId, false).input?.get(CompLedger.INPUT_KEY) as? String)?.takeIf { it.isNotBlank() }
 
     fun getWorkflow(workflowId: String): Workflow = workflows.getWorkflow(workflowId, true)
 
@@ -142,16 +173,18 @@ class ConductorStarter(client: ConductorClient) {
     /**
      * Whole-run retry (v0.6d): re-run [workflowId] from the start with the test-only fault hooks stripped,
      * reusing the SAME workflowId so the console's existing run row re-lights. Returns the (unchanged) id.
+     * R01 D4/D10: the re-run is a new execution; its input carries [executionInstanceId] (see [rerunInput]).
      *
      * Conductor's `rerunWorkflow` with a null `reRunFromTaskId` re-runs from the beginning; supplying a fresh
      * `workflowInput` replaces the original input, so dropping `_failAtBlockId` removes the injected fault and
      * the re-run recovers. (No park primitive exists in Conductor; see the design doc.)
      */
-    fun rerunFromStart(workflowId: String): String {
+    fun rerunFromStart(workflowId: String, executionInstanceId: String): String {
         val original: Map<String, Any?> = workflows.getWorkflow(workflowId, false).input ?: emptyMap()
+        val input = rerunInput(original, executionInstanceId)   // throws RerunRefused before anything is sent
         val req = RerunWorkflowRequest().apply {
             reRunFromWorkflowId = workflowId
-            workflowInput = stripTestHooks(original)
+            workflowInput = input
             // reRunFromTaskId left null => re-run from the start of the workflow.
         }
         return workflows.rerunWorkflow(workflowId, req)
@@ -171,8 +204,14 @@ class ConductorStarter(client: ConductorClient) {
      * keys on `input.workflowId`, so the dispatched run is observable like any natural compensation run.
      */
     fun abortWithCompensation(workflowId: String, reason: String) {
-        val compName = "${workflows.getWorkflow(workflowId, false).workflowName}-compensation"
+        val main = workflows.getWorkflow(workflowId, false)
+        val compName = "${main.workflowName}-compensation"
         workflows.terminateWorkflow(workflowId, reason)                 // stop the run (no auto failureWorkflow)
-        start(compName, mapOf("workflowId" to workflowId))             // dispatch the compensation ourselves
+        // R01: the compensation unwinds the aborted execution's ledger rows, so it carries that execution's id.
+        val instance = main.input?.get(CompLedger.INPUT_KEY) as? String
+        start(compName, buildMap {
+            put("workflowId", workflowId)
+            instance?.let { put(CompLedger.INPUT_KEY, it) }
+        })                                                              // dispatch the compensation ourselves
     }
 }

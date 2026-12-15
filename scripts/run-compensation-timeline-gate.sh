@@ -100,7 +100,7 @@ echo "[GATE] worker poll-bound comp-timeline@1.0.0 WITHOUT restart"
 echo "[GATE] ===== Assert 1: ordered compensation timeline (all COMPENSATED, reverse-topo) ====="
 psql_q "TRUNCATE fault_inject" >/dev/null
 RUN_TL="comp-tl-1"
-curl -fsS -X POST "$API/api/workflows/comp-timeline/1.0.0/run" -H 'Content-Type: application/json' \
+curl -fsS -X POST "$API/api/workflows/comp-timeline/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' \
   -d "{\"runId\":\"$RUN_TL\",\"failAtBlockId\":\"transform.map\"}" >/dev/null || fail "start comp-timeline run failed"
 curl -fsS "$API/api/runs/$RUN_TL?wait=true" | grep -q '"completed":false' || fail "comp-timeline run should have compensated"
 TL=$(curl -fsS "$API/api/runs/$RUN_TL/compensation")
@@ -117,7 +117,7 @@ echo "[GATE] ===== Assert 2: best-effort — a failed compensation is recorded F
 psql_q "INSERT INTO fault_inject(block_id, phase) VALUES ('notify.email','compensate') ON CONFLICT DO NOTHING" >/dev/null
 psql_q "TRUNCATE target_rows" >/dev/null
 RUN_CF="comp-tl-fail-1"
-curl -fsS -X POST "$API/api/workflows/comp-timeline/1.0.0/run" -H 'Content-Type: application/json' \
+curl -fsS -X POST "$API/api/workflows/comp-timeline/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' \
   -d "{\"runId\":\"$RUN_CF\",\"failAtBlockId\":\"transform.map\"}" >/dev/null || fail "start comp-fault run failed"
 curl -fsS "$API/api/runs/$RUN_CF?wait=true" | grep -q '"completed":false' || fail "comp-fault run should have compensated"
 TLF=$(curl -fsS "$API/api/runs/$RUN_CF/compensation")

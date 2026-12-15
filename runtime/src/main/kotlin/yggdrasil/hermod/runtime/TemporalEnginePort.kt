@@ -40,4 +40,8 @@ class TemporalEnginePort(
         client.newWorkflowStub(SagaWorkflow::class.java, workflowId).queryCompensationTimeline()
     override fun awaitResult(workflowId: String): WorkflowOutput =
         client.newUntypedWorkflowStub(workflowId).getResult(WorkflowOutput::class.java)
+
+    // The caller chose the workflow id, so a lost start answer is recovered by asking whether that id exists.
+    override fun findStarted(runIdHint: String?, workflowName: String, executionInstanceId: String): String? =
+        runIdHint?.takeIf { try { queryStatus(it); true } catch (e: Exception) { false } }
 }

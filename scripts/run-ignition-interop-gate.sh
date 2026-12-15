@@ -167,7 +167,7 @@ echo "[GATE] ===== T1: happy path — approve the activate gate → staged + act
 psql_q "TRUNCATE fault_inject, target_rows, command_audit" >/dev/null
 seed_setpoints "recipe.rpmSetpoint=1500" "recipe.tempSetpoint=200"
 RUN_T1="opcua-happy-1"
-curl -fsS -X POST "$RUN_URL" -H 'Content-Type: application/json' -d "{\"runId\":\"$RUN_T1\"}" >/dev/null || fail "T1 start failed"
+curl -fsS -X POST "$RUN_URL" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' -d "{\"runId\":\"$RUN_T1\"}" >/dev/null || fail "T1 start failed"
 wait_node "$RUN_T1" activateRecipe AWAITING_APPROVAL || fail "T1 never reached the activate gate (activateRecipe AWAITING_APPROVAL)"
 curl -fsS -X POST "$API/api/runs/$RUN_T1/approve" >/dev/null || fail "T1 approve failed"
 curl -fsS "$API/api/runs/$RUN_T1?wait=true" | grep -q '"completed":true' || fail "T1 did not complete after approve"
@@ -184,7 +184,7 @@ echo "[GATE] ===== T2b: RESTORE of staged setpoints — clean run to the gate, t
 psql_q "TRUNCATE fault_inject, target_rows, command_audit" >/dev/null
 seed_setpoints "recipe.rpmSetpoint=1500" "recipe.tempSetpoint=200"
 RUN_T2B="opcua-restore-1"
-curl -fsS -X POST "$RUN_URL" -H 'Content-Type: application/json' -d "{\"runId\":\"$RUN_T2B\"}" >/dev/null || fail "T2b start failed"
+curl -fsS -X POST "$RUN_URL" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' -d "{\"runId\":\"$RUN_T2B\"}" >/dev/null || fail "T2b start failed"
 wait_node "$RUN_T2B" activateRecipe AWAITING_APPROVAL || fail "T2b never reached the activate gate"
 [ "$(aud opcua.write WRITTEN)" = "2" ] || fail "T2b stageRecipe should have written 2 setpoints before the gate, got $(aud opcua.write WRITTEN)"
 curl -fsS -X POST "$API/api/runs/$RUN_T2B/reject" >/dev/null || fail "T2b reject failed"
@@ -202,7 +202,7 @@ echo "[GATE] ===== T3: EURange-reject — rpm=9999 (model high=3000) → stageRe
 psql_q "TRUNCATE fault_inject, target_rows, command_audit" >/dev/null
 seed_setpoints "recipe.rpmSetpoint=9999"
 RUN_T3="opcua-eurange-1"
-curl -fsS -X POST "$RUN_URL" -H 'Content-Type: application/json' -d "{\"runId\":\"$RUN_T3\"}" >/dev/null || fail "T3 start failed"
+curl -fsS -X POST "$RUN_URL" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' -d "{\"runId\":\"$RUN_T3\"}" >/dev/null || fail "T3 start failed"
 curl -fsS "$API/api/runs/$RUN_T3?wait=true" | grep -q '"completed":false' || fail "T3 should have failed/compensated"
 [ "$(aud opcua.write EURANGE_REJECT)" -ge 1 ] || fail "T3 expected an opcua.write EURANGE_REJECT audit row"
 [ "$(aud opcua.call CONFIRMED)" = "0" ]       || fail "T3 activate must NOT have fired"
@@ -213,7 +213,7 @@ echo "[GATE] ===== T4: deny-by-default — node absent from command-policy.json 
 psql_q "TRUNCATE fault_inject, target_rows, command_audit" >/dev/null
 seed_setpoints "recipe.secretValve=1"
 RUN_T4="opcua-deny-1"
-curl -fsS -X POST "$RUN_URL" -H 'Content-Type: application/json' -d "{\"runId\":\"$RUN_T4\"}" >/dev/null || fail "T4 start failed"
+curl -fsS -X POST "$RUN_URL" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' -d "{\"runId\":\"$RUN_T4\"}" >/dev/null || fail "T4 start failed"
 curl -fsS "$API/api/runs/$RUN_T4?wait=true" | grep -q '"completed":false' || fail "T4 should have failed/compensated"
 [ "$(aud opcua.write DENIED)" -ge 1 ] || fail "T4 expected an opcua.write DENIED audit row"
 [ "$(aud opcua.call CONFIRMED)" = "0" ] || fail "T4 activate must NOT have fired"

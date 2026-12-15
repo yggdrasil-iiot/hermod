@@ -142,7 +142,7 @@ done
 # ===========================================================================
 echo "[GATE] ===== Assert T1: retry recovers a failed+compensated run (whole-run rerun) ====="
 # Run comp-timeline with a forward fault at transform.map(sink): main FAILS, upstream [n,m] compensate.
-RUN_T1=$(curl -s -o "$WORK/run_t1.json" -w '%{http_code}' -X POST "$API/api/workflows/comp-timeline/1.0.0/run" \
+RUN_T1=$(curl -s -o "$WORK/run_t1.json" -w '%{http_code}' -X POST "$API/api/workflows/comp-timeline/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" \
   -H 'Content-Type: application/json' --data-binary '{"engine":"conductor","failAtBlockId":"transform.map"}')
 echo "[GATE] run T1 {engine:conductor, failAtBlockId:transform.map} http=$RUN_T1 body=$(cat "$WORK/run_t1.json")"
 [ "$RUN_T1" = "200" ] || fail "run T1 expected 200, got $RUN_T1; body=$(cat "$WORK/run_t1.json")"
@@ -172,7 +172,7 @@ echo "[GATE] T1 precondition /compensation = $(cat "$WORK/comp_t1.json" 2>/dev/n
 echo "[GATE] T1 precondition: failed run compensated [n,m]"
 
 # Retry the whole run (empty-body POST with {"nodeId":""}; the relaxed route + Conductor port ignore nodeId).
-RETRY=$(curl -s -o "$WORK/retry_t1.txt" -w '%{http_code}' -X POST "$API/api/runs/$RUNID/retry" \
+RETRY=$(curl -s -o "$WORK/retry_t1.txt" -w '%{http_code}' -X POST "$API/api/runs/$RUNID/retry" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" \
   -H 'Content-Type: application/json' --data-binary '{"nodeId":""}')
 echo "[GATE] T1 retry http=$RETRY"
 [ "$RETRY" = "200" ] || fail "retry T1 expected 200, got $RETRY; body=$(cat "$WORK/retry_t1.txt")"
@@ -208,7 +208,7 @@ echo "[GATE] assert T1 PASS"
 # ===========================================================================
 echo "[GATE] ===== Assert T2: abort terminates a RUNNING gated run AND compensates upstream ====="
 # Run ot-recipe-apply with NO fault: forward completes through preflight, run waits at applyPLC (WAIT gate).
-RUN_T2=$(curl -s -o "$WORK/run_t2.json" -w '%{http_code}' -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" \
+RUN_T2=$(curl -s -o "$WORK/run_t2.json" -w '%{http_code}' -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" \
   -H 'Content-Type: application/json' --data-binary '{"engine":"conductor"}')
 echo "[GATE] run T2 {engine:conductor} http=$RUN_T2 body=$(cat "$WORK/run_t2.json")"
 [ "$RUN_T2" = "200" ] || fail "run T2 expected 200, got $RUN_T2; body=$(cat "$WORK/run_t2.json")"

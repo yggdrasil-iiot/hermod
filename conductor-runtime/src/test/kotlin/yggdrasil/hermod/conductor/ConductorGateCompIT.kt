@@ -132,7 +132,7 @@ class ConductorGateCompIT {
     fun `human gate APPROVE blocks at WAIT then completes`() {
         seed()
         val starter = ConductorStarter(client)
-        val workflowId = starter.start("it-gate", mapOf("rows" to emptyList<Any?>(), "workflowId" to ""))
+        val workflowId = starter.start("it-gate", mapOf("rows" to emptyList<Any?>(), "workflowId" to "", CompLedger.INPUT_KEY to java.util.UUID.randomUUID().toString()))
         assertTrue(workflowId.isNotBlank(), "start must return a workflowId")
 
         // Run reaches the WAIT and BLOCKS there (RUNNING, WAIT task IN_PROGRESS).
@@ -161,7 +161,7 @@ class ConductorGateCompIT {
     fun `human gate REJECT triggers reverse-order compensation that undoes the upsert and marks the ledger`() {
         seed()
         val starter = ConductorStarter(client)
-        val workflowId = starter.start("it-gate", mapOf("rows" to emptyList<Any?>(), "workflowId" to ""))
+        val workflowId = starter.start("it-gate", mapOf("rows" to emptyList<Any?>(), "workflowId" to "", CompLedger.INPUT_KEY to java.util.UUID.randomUUID().toString()))
 
         val blocked = awaitWaitBlocked(starter, workflowId)
         assertEquals(Workflow.WorkflowStatus.RUNNING, blocked.status, "must block at the gate before reject")
@@ -216,7 +216,7 @@ class ConductorGateCompIT {
         // Inject the fault via start input: ForwardWorker reads `_failAtBlockId` (emit forwards it into every task).
         val workflowId = starter.start(
             "it-midfail",
-            mapOf("rows" to emptyList<Any?>(), "workflowId" to "", "_failAtBlockId" to "notify.email"),
+            mapOf("rows" to emptyList<Any?>(), "workflowId" to "", CompLedger.INPUT_KEY to java.util.UUID.randomUUID().toString(), "_failAtBlockId" to "notify.email"),
         )
 
         // db.upsert succeeds + ledgers; notify.email throws PermanentBlockFailure -> task FAILED_WITH_TERMINAL_ERROR

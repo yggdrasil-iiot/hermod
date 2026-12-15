@@ -114,7 +114,7 @@ echo "[GATE] worker poll-bound ot-recipe-apply@1.0.0 WITHOUT restart"
 echo "[GATE] ===== A1: happy path — operator approves the actuation gate ====="
 psql_q "TRUNCATE fault_inject" >/dev/null
 RUN_OK="scn-happy-1"
-curl -fsS -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" -H 'Content-Type: application/json' \
+curl -fsS -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' \
   -d "{\"runId\":\"$RUN_OK\"}" >/dev/null || fail "A1 start failed"
 GATED=0
 for i in $(seq 1 30); do
@@ -133,7 +133,7 @@ echo "[GATE] ===== A3: preflight fails BEFORE actuation → ordered reverse-topo
 psql_q "TRUNCATE fault_inject" >/dev/null
 psql_q "TRUNCATE target_rows" >/dev/null
 RUN_FF="scn-failforward-1"
-curl -fsS -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" -H 'Content-Type: application/json' \
+curl -fsS -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' \
   -d "{\"runId\":\"$RUN_FF\",\"failAtBlockId\":\"transform.map\"}" >/dev/null || fail "A3 start failed"
 curl -fsS "$API/api/runs/$RUN_FF?wait=true" | grep -q '"completed":false' || fail "A3 should have compensated"
 TL=$(curl -fsS "$API/api/runs/$RUN_FF/compensation")
@@ -152,7 +152,7 @@ echo "[GATE] ===== A5: operator intervention — park the faulted preflight, ret
 psql_q "TRUNCATE target_rows" >/dev/null
 psql_q "INSERT INTO fault_inject(block_id) VALUES ('transform.map') ON CONFLICT DO NOTHING" >/dev/null
 RUN_IV="scn-intervene-1"
-curl -fsS -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" -H 'Content-Type: application/json' \
+curl -fsS -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' \
   -d "{\"runId\":\"$RUN_IV\",\"interactive\":true}" >/dev/null || fail "A5 start failed"
 PARKED=0
 for i in $(seq 1 30); do
@@ -162,7 +162,7 @@ done
 [ "$PARKED" = "1" ] || fail "A5 preflight never PARKED"
 curl -fsS "$API/api/runs/$RUN_IV" | grep -qE '"status":"WORKFLOW_EXECUTION_STATUS_RUNNING"' || fail "A5 parked run should still be RUNNING"
 psql_q "DELETE FROM fault_inject WHERE block_id='transform.map'" >/dev/null
-curl -fsS -X POST "$API/api/runs/$RUN_IV/retry" -H 'Content-Type: application/json' -d '{"nodeId":"preflight"}' >/dev/null || fail "A5 retry failed"
+curl -fsS -X POST "$API/api/runs/$RUN_IV/retry" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' -d '{"nodeId":"preflight"}' >/dev/null || fail "A5 retry failed"
 GATED=0
 for i in $(seq 1 30); do
   if curl -fsS "$API/api/runs/$RUN_IV/nodes" | grep -q '"preflight":"DONE"'; then GATED=1; break; fi
@@ -178,7 +178,7 @@ echo "[GATE] ===== A6: best-effort — a failed compensation is recorded COMP_FA
 psql_q "TRUNCATE fault_inject" >/dev/null
 psql_q "TRUNCATE target_rows" >/dev/null
 RUN_BE="scn-besteffort-1"
-curl -fsS -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" -H 'Content-Type: application/json' \
+curl -fsS -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' \
   -d "{\"runId\":\"$RUN_BE\"}" >/dev/null || fail "A6 start failed"
 GATED=0
 for i in $(seq 1 30); do
