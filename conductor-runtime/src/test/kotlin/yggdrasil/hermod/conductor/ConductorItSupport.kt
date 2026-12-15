@@ -58,20 +58,9 @@ object ConductorItSupport {
             """
             CREATE TABLE IF NOT EXISTS source_rows (id text PRIMARY KEY, val text);
             CREATE TABLE IF NOT EXISTS target_rows (id text PRIMARY KEY, val text);
-            CREATE TABLE IF NOT EXISTS comp_ledger (
-              workflow_id text    NOT NULL,
-              node_id     text    NOT NULL,
-              block_id    text    NOT NULL,
-              version     text    NOT NULL,
-              bound_state jsonb   NOT NULL,
-              compensated boolean NOT NULL DEFAULT false,
-              outcome     text,
-              at_millis   bigint,
-              idx         int,
-              PRIMARY KEY (workflow_id, node_id)
-            );
             """.trimIndent()
         )
+        CompLedger { Db.connect() }.migrate()   // R01 comp_ledger shape
         initialized = true
     }
 

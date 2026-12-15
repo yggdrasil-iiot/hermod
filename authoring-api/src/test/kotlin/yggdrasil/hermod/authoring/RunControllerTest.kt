@@ -53,7 +53,13 @@ class RunControllerTest {
     // would leak ACROSS test methods (several use runId "r1"). Reset them before each test for isolation.
     @org.junit.jupiter.api.BeforeEach fun resetPorts() {
         org.mockito.Mockito.reset(temporal, conductor)
+        cfg.ledger.instances.clear(); cfg.ledger.requests.clear()
     }
+
+    private var keySeq = 0
+    private fun key() = "test-key-${++keySeq}"
+    private fun org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder.keyed(k: String = key()) =
+        header(ExecutionService.HEADER, k)
 
     // Default engine for a runId is "temporal" unless a test overrides engineOf. So queries route to `temporal`.
     private fun routeTemporal() { given(runStore.engineOf(anyNonNull())).willReturn("temporal") }
@@ -67,19 +73,56 @@ class RunControllerTest {
         // RunController now injects a RunReconciler; @WebMvcTest won't scan the @Component, so supply a real one
         // over the mocked RunStore + this router (its reconcile/isFrozen are exercised by the live gate, not here).
         @Bean fun runReconciler(runStore: RunStore, router: EngineRouter): RunReconciler = RunReconciler(runStore, router)
+        // R01: a real ExecutionService over an in-memory ledger (no stream: no generation, no one-active rule).
+        val ledger = FakeExecutionLedger(streamId = null)
+        @Bean fun executionService(runStore: RunStore, router: EngineRouter): ExecutionService =
+            ExecutionService(ledger, runStore, router)
     }
 
     @Test fun `run starts the workflow when the def exists`() {
         given(store.get("diamond","1.0.0")).willReturn(WorkflowDef("diamond", emptyList()))
         given(temporal.start(eqOf("r1"), anyNonNull())).willReturn("r1")
-        mvc.perform(post("/api/workflows/diamond/1.0.0/run").contentType(MediaType.APPLICATION_JSON).content("""{"runId":"r1"}"""))
+        mvc.perform(post("/api/workflows/diamond/1.0.0/run").keyed().contentType(MediaType.APPLICATION_JSON).content("""{"runId":"r1"}"""))
             .andExpect(status().isOk).andExpect(jsonPath("$.runId").value("r1"))
+            .andExpect(jsonPath("$.executionInstanceId").isString)
         verify(temporal).start(eqOf("r1"), anyNonNull())   // start takes 2 non-null params → both must be matchers
+    }
+
+    @Test fun `run without an Idempotency-Key is refused with 400 and starts nothing (R01 D5)`() {
+        given(store.get("diamond","1.0.0")).willReturn(WorkflowDef("diamond", emptyList()))
+        mvc.perform(post("/api/workflows/diamond/1.0.0/run").contentType(MediaType.APPLICATION_JSON).content("""{"runId":"r1"}"""))
+            .andExpect(status().isBadRequest)
+            .andExpect(jsonPath("$.error").value("idempotency-key-required"))
+        org.mockito.Mockito.verifyNoInteractions(temporal)
+    }
+
+    @Test fun `the same Idempotency-Key twice starts once and answers with the same instance (R01 D5)`() {
+        given(store.get("diamond","1.0.0")).willReturn(WorkflowDef("diamond", emptyList()))
+        given(temporal.start(eqOf("r1"), anyNonNull())).willReturn("r1")
+        val k = key()
+        val first = mvc.perform(post("/api/workflows/diamond/1.0.0/run").keyed(k).contentType(MediaType.APPLICATION_JSON)
+            .content("""{"runId":"r1"}""")).andExpect(status().isOk).andReturn().response.contentAsString
+        val second = mvc.perform(post("/api/workflows/diamond/1.0.0/run").keyed(k).contentType(MediaType.APPLICATION_JSON)
+            .content("""{"runId":"r1"}""")).andExpect(status().isOk).andReturn().response.contentAsString
+        kotlin.test.assertEquals(first, second)
+        verify(temporal, org.mockito.Mockito.times(1)).start(eqOf("r1"), anyNonNull())
+    }
+
+    @Test fun `a key reused for another workflow is refused with 422`() {
+        given(store.get("diamond","1.0.0")).willReturn(WorkflowDef("diamond", emptyList()))
+        given(store.get("other","1.0.0")).willReturn(WorkflowDef("other", emptyList()))
+        given(temporal.start(eqOf("r1"), anyNonNull())).willReturn("r1")
+        val k = key()
+        mvc.perform(post("/api/workflows/diamond/1.0.0/run").keyed(k).contentType(MediaType.APPLICATION_JSON).content("""{"runId":"r1"}"""))
+            .andExpect(status().isOk)
+        mvc.perform(post("/api/workflows/other/1.0.0/run").keyed(k).contentType(MediaType.APPLICATION_JSON).content("""{"runId":"r2"}"""))
+            .andExpect(status().isUnprocessableEntity)
+            .andExpect(jsonPath("$.error").value("idempotency-key-reused"))
     }
 
     @Test fun `run returns 404 when the def is absent`() {
         given(store.get("nope","9.9.9")).willReturn(null)
-        mvc.perform(post("/api/workflows/nope/9.9.9/run").contentType(MediaType.APPLICATION_JSON).content("{}"))
+        mvc.perform(post("/api/workflows/nope/9.9.9/run").keyed().contentType(MediaType.APPLICATION_JSON).content("{}"))
             .andExpect(status().isNotFound)
     }
 
@@ -134,22 +177,27 @@ class RunControllerTest {
     @Test fun `run records the run after starting it`() {
         given(store.get("diamond","1.0.0")).willReturn(WorkflowDef("diamond", emptyList()))
         given(temporal.start(eqOf("r1"), anyNonNull())).willReturn("r1")
-        mvc.perform(post("/api/workflows/diamond/1.0.0/run").contentType(MediaType.APPLICATION_JSON).content("""{"runId":"r1","slowMs":600}"""))
+        mvc.perform(post("/api/workflows/diamond/1.0.0/run").keyed().contentType(MediaType.APPLICATION_JSON).content("""{"runId":"r1","slowMs":600}"""))
             .andExpect(status().isOk)
         verify(temporal).start(eqOf("r1"), anyNonNull())
-        // records the RETURNED id + the (default) temporal engine
-        verify(runStore).record(eqOf("r1"), eqOf("diamond"), eqOf("1.0.0"), anyNonNull(), eqOf("temporal"))
+        // records the RETURNED id + the (default) temporal engine + the issued execution instance
+        val id = cfg.ledger.instances.values.single().id
+        verify(runStore).record(eqOf("r1"), eqOf("diamond"), eqOf("1.0.0"), anyNonNull(), eqOf("temporal"), eqOf(id))
     }
 
     @Test fun `run with engine conductor routes to the conductor port and records engine conductor`() {
         given(store.get("diamond","1.0.0")).willReturn(WorkflowDef("diamond", emptyList()))
         // Conductor generates its own id; record THAT (here "cwf-1"), not the caller runId.
-        given(conductor.start(eqOf("rc"), anyNonNull())).willReturn("cwf-1")
-        mvc.perform(post("/api/workflows/diamond/1.0.0/run").contentType(MediaType.APPLICATION_JSON)
+        given(conductor.start(anyNonNull(), anyNonNull())).willReturn("cwf-1")
+        mvc.perform(post("/api/workflows/diamond/1.0.0/run").keyed().contentType(MediaType.APPLICATION_JSON)
             .content("""{"runId":"rc","engine":"conductor"}"""))
             .andExpect(status().isOk).andExpect(jsonPath("$.runId").value("cwf-1"))
-        verify(conductor).start(eqOf("rc"), anyNonNull())
-        verify(runStore).record(eqOf("cwf-1"), eqOf("diamond"), eqOf("1.0.0"), anyNonNull(), eqOf("conductor"))
+        val cap = org.mockito.ArgumentCaptor.forClass(yggdrasil.hermod.runtime.WorkflowInput::class.java)
+        verify(conductor).start(anyNonNull(), cap.capture() ?: yggdrasil.hermod.runtime.WorkflowInput())
+        val inst = cfg.ledger.instances.values.single()
+        kotlin.test.assertEquals(inst.id, cap.value.executionInstanceId)   // the start carries the issued instance
+        kotlin.test.assertEquals("cwf-1", inst.runId)
+        verify(runStore).record(eqOf("cwf-1"), eqOf("diamond"), eqOf("1.0.0"), anyNonNull(), eqOf("conductor"), eqOf(inst.id))
     }
 
     @Test fun `query routes by engineOf to the conductor port`() {
@@ -188,18 +236,34 @@ class RunControllerTest {
             .andExpect(jsonPath("$[0].status").value("UNKNOWN"))
     }
 
-    @Test fun `retry signals the engine with the nodeId`() {
+    @Test fun `retry resumes a Temporal run with the nodeId under its current instance`() {
         routeTemporal()
-        mvc.perform(post("/api/runs/r1/retry").contentType(MediaType.APPLICATION_JSON).content("""{"nodeId":"sink"}"""))
+        given(runStore.get("r1")).willReturn(RunStore.Row("r1", "a", "1.0.0", "{}", 1L, "temporal", executionInstanceId = "ei-1"))
+        val k = key()
+        mvc.perform(post("/api/runs/r1/retry").keyed(k).contentType(MediaType.APPLICATION_JSON).content("""{"nodeId":"sink"}"""))
+            .andExpect(status().isOk).andExpect(jsonPath("$.executionInstanceId").value("ei-1"))
+        mvc.perform(post("/api/runs/r1/retry").keyed(k).contentType(MediaType.APPLICATION_JSON).content("""{"nodeId":"sink"}"""))
             .andExpect(status().isOk)
-        verify(temporal).signalRetry("r1", "sink")
+        verify(temporal, org.mockito.Mockito.times(1)).signalRetry("r1", "sink")   // the repeated key signals nothing
     }
 
-    @Test fun `retry with empty body signals the engine with an empty nodeId`() {
-        given(runStore.engineOf("r1")).willReturn("conductor")   // route to the conductor mock
-        mvc.perform(post("/api/runs/r1/retry"))                  // no body at all
-            .andExpect(status().isOk)
-        verify(conductor).signalRetry("r1", "")
+    @Test fun `retry without an Idempotency-Key is refused with 400`() {
+        mvc.perform(post("/api/runs/r1/retry")).andExpect(status().isBadRequest)
+        org.mockito.Mockito.verifyNoInteractions(temporal, conductor)
+    }
+
+    @Test fun `retry of a Conductor run is a full re-run as a new instance, sent once per key`() {
+        given(runStore.engineOf("r1")).willReturn("conductor")
+        given(runStore.get("r1")).willReturn(RunStore.Row("r1", "a", "1.0.0", "{}", 1L, "conductor", executionInstanceId = "ei-a"))
+        given(conductor.retryStartsNewExecution).willReturn(true)
+        given(conductor.queryStatus("r1")).willReturn("FAILED")
+        val k = key()
+        mvc.perform(post("/api/runs/r1/retry").keyed(k)).andExpect(status().isOk)   // no body at all
+        mvc.perform(post("/api/runs/r1/retry").keyed(k)).andExpect(status().isOk)
+        val b = cfg.ledger.instances.values.single()
+        kotlin.test.assertEquals("ei-a", b.previousInstanceId)
+        verify(conductor, org.mockito.Mockito.times(1)).rerun("r1", b.id)
+        verify(runStore).setExecutionInstance("r1", b.id)
     }
 
     @Test fun `abort signals the engine`() {
@@ -232,7 +296,7 @@ class RunControllerTest {
     @Test fun `run passes the interactive flag into WorkflowInput`() {
         given(store.get("diamond","1.0.0")).willReturn(WorkflowDef("diamond", emptyList()))
         given(temporal.start(eqOf("r9"), anyNonNull())).willReturn("r9")
-        mvc.perform(post("/api/workflows/diamond/1.0.0/run").contentType(MediaType.APPLICATION_JSON)
+        mvc.perform(post("/api/workflows/diamond/1.0.0/run").keyed().contentType(MediaType.APPLICATION_JSON)
             .content("""{"runId":"r9","interactive":true}""")).andExpect(status().isOk)
         val cap = org.mockito.ArgumentCaptor.forClass(yggdrasil.hermod.runtime.WorkflowInput::class.java)
         // capture() returns null at match time; the elvis satisfies Kotlin's non-null param (same idiom as anyNonNull)

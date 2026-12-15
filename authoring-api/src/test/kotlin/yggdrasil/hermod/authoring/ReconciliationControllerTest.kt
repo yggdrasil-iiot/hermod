@@ -39,12 +39,18 @@ class ReconciliationControllerTest {
     @Autowired lateinit var cfg: Beans
     private val temporal: EnginePort get() = cfg.temporal
 
-    @org.junit.jupiter.api.BeforeEach fun reset() { org.mockito.Mockito.reset(temporal) }
+    @org.junit.jupiter.api.BeforeEach fun reset() {
+        org.mockito.Mockito.reset(temporal)
+        cfg.ledger.instances.clear(); cfg.ledger.requests.clear()
+    }
 
     @TestConfiguration
     class Beans {
         val temporal: EnginePort = mock(EnginePort::class.java)
         @Bean fun engineRouter(): EngineRouter = EngineRouter(mapOf("temporal" to lazyOf(temporal)))
+        val ledger = FakeExecutionLedger(streamId = null)
+        @Bean fun executionService(runStore: RunStore, router: EngineRouter): ExecutionService =
+            ExecutionService(ledger, runStore, router)
     }
 
     private val rpm = CanonicalSetpoint("recipe.rpmSetpoint", "ns=2;s=Recipe/Rpm", 1500.0, 1.0)
@@ -60,7 +66,24 @@ class ReconciliationControllerTest {
             .andExpect(status().isOk).andExpect(jsonPath("$.runId").value("run-xyz"))
         verify(seeder).seed(eqOf(mapOf("recipe.rpmSetpoint" to "1500.0")))
         verify(temporal).start(eqOf("r1"), anyNonNull())
-        verify(runStore).record(eqOf("run-xyz"), eqOf("ot-recipe-stage-activate"), eqOf("1.0.0"), anyNonNull(), eqOf("temporal"))
+        val id = cfg.ledger.instances.values.single().id
+        verify(runStore).record(eqOf("run-xyz"), eqOf("ot-recipe-stage-activate"), eqOf("1.0.0"), anyNonNull(), eqOf("temporal"), eqOf(id))
+    }
+
+    // R01 D5: without a header the request is keyed by its reconciliationId, so a resent signal starts nothing new.
+    @Test fun `a resent reconciliation starts the saga once`() {
+        given(canonical.byKey("recipe.rpmSetpoint")).willReturn(rpm)
+        given(workflowStore.get("ot-recipe-stage-activate", "1.0.0"))
+            .willReturn(yggdrasil.hermod.core.WorkflowDef("ot-recipe-stage-activate", emptyList()))
+        given(temporal.start(eqOf("r1"), anyNonNull())).willReturn("run-xyz")
+        given(provenance.resolve()).willReturn(ProvenanceService.Result.Ok("d".repeat(40), "csha"))
+        repeat(2) {
+            mvc.perform(post("/api/reconciliations").contentType(MediaType.APPLICATION_JSON)
+                .content("""{"reconciliationId":"r1","nodes":["recipe.rpmSetpoint"],"source":"resequence-drift"}"""))
+                .andExpect(status().isOk).andExpect(jsonPath("$.runId").value("run-xyz"))
+        }
+        verify(temporal, org.mockito.Mockito.times(1)).start(eqOf("r1"), anyNonNull())
+        verify(seeder, org.mockito.Mockito.times(1)).seed(anyNonNull())
     }
 
     @Test fun `unknown or ungoverned node is rejected 400 with no run started`() {

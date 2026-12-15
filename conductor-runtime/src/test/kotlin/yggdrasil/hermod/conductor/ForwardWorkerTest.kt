@@ -45,21 +45,7 @@ class ForwardWorkerTest {
         @JvmStatic
         fun setup() {
             DbTestSupport.override(postgres.jdbcUrl, postgres.username, postgres.password)
-            // Create comp_ledger table
-            DbTestSupport.exec("""
-                CREATE TABLE IF NOT EXISTS comp_ledger (
-                  workflow_id text    NOT NULL,
-                  node_id     text    NOT NULL,
-                  block_id    text    NOT NULL,
-                  version     text    NOT NULL,
-                  bound_state jsonb   NOT NULL,
-                  compensated boolean NOT NULL DEFAULT false,
-                  outcome     text,
-                  at_millis   bigint,
-                  idx         int,
-                  PRIMARY KEY (workflow_id, node_id)
-                )
-            """.trimIndent())
+            CompLedger { Db.connect() }.migrate()   // R01 table shape
 
             // Build a real registry that includes the builtin contracts (loaded from classpath manifests)
             // We use a minimal in-memory registry: only needs to resolve the contracts, not publish plugins
@@ -97,6 +83,7 @@ class ForwardWorkerTest {
                 "_pinnedVersion" to version,
                 "_outputName" to outputName,
                 "_nodeId" to nodeId,
+                "_executionInstanceId" to workflowId,   // tests use the workflow id as the execution id
                 "rows" to rows,
             )
             return t
@@ -224,5 +211,23 @@ class ForwardWorkerTest {
         }
         worker.execute(t)
         assertEquals(0L, captured.get().slowMs)
+    }
+
+    // R01 D10: a compensable step whose input carries no execution instance id does not run (its ledger row could
+    // not be told apart from another execution under the same workflowId).
+    @Test
+    fun `compensable step without executionInstanceId fails terminally and does not run`() {
+        var ran = false
+        val spy = object : Block {
+            override val id = "db.upsert"
+            override fun forward(input: BlockInput): BlockOutput { ran = true; return BlockOutput(emptyList(), emptyMap()) }
+            override fun compensate(boundState: Map<String, String>, ctx: CompensationContext) = CompensationAction("RESTORE", "x")
+        }
+        val worker = ForwardWorker(blockId = "db.upsert", registry = registry, ledger = ledger, resolveHandler = { _, _ -> spy })
+        val task = makeTask(workflowId = "wf-fw-no-ei", nodeId = "n-comp").apply { inputData.remove("_executionInstanceId") }
+        val result = worker.execute(task)
+        assertEquals(TaskResult.Status.FAILED_WITH_TERMINAL_ERROR, result.status)
+        assertEquals(false, ran)
+        assertEquals(0, DbTestSupport.count("comp_ledger", "workflow_id = 'wf-fw-no-ei'"))
     }
 }

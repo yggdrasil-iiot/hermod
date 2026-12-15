@@ -19,6 +19,8 @@ class RunReconciler(
     // Outbound governance-event surface (spec 2026-07-01). null unless HERMOD_EMIT_MODE is on
     // (EmitConfig returns null beans) → this path is byte-identical to today when emit is off.
     private val emitter: yggdrasil.hermod.authoring.emit.GovernanceEventEmitter? = null,
+    // R01: ends the run's execution instance when the run is first seen terminal (null in DB-free unit tests).
+    private val executions: yggdrasil.hermod.registry.ExecutionLedger? = null,
 ) {
     private val log = LoggerFactory.getLogger(RunReconciler::class.java)
     private val graceMs = 30_000L   // backend analogue of RunDetail TERMINAL_GRACE=30 (×1s); §3.3
@@ -45,7 +47,10 @@ class RunReconciler(
             val timelineResult = runCatchingQuiet { port.queryCompensationTimeline(runId) }
             val timeline = timelineResult ?: emptyList()
             val compOutcome = RunStatus.summarizeCompOutcome(timeline)
-            if (row.finalStatus == null) runStore.markTerminal(runId, status, compOutcome)  // write-once (RAW)
+            if (row.finalStatus == null) {
+                runStore.markTerminal(runId, status, compOutcome)  // write-once (RAW)
+                executions?.endForRun(runId)                        // frees the stream for the next execution (D3)
+            }
             else if (timelineResult != null) runStore.refreshCompOutcome(runId, compOutcome) // refresh on a real read only
             runCatchingQuiet { port.queryNodeStates(runId) }?.let { runStore.snapshotNodeStates(runId, it) }
             if (timelineResult != null) runStore.snapshotCompEvents(runId, timeline.map { it.toRow() })

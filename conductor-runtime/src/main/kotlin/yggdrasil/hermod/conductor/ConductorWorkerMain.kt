@@ -49,6 +49,10 @@ fun main() {
     val pollers = BlockPollers(workerFor = { ForwardWorker(it, registry, ledger) }, start = ::startPolling)
 
     println("[$workerName] starting conductor workers against $serverUrl")
+    // R01: bring comp_ledger to the (execution_instance_id, node_id) key, keeping existing rows (comp-ledger-r01.sql).
+    try { ledger.migrate() } catch (e: Exception) {
+        System.err.println("[$workerName] comp_ledger migration did not run (ledger writes will fail until it does): ${e.message}")
+    }
     startPolling(listOf(CompensateWorker(registry, ledger)))
     val initial = pollers.sync(knownTaskTypes())
     println("[$workerName] task types=$initial + $COMPENSATE_TASK")

@@ -355,7 +355,7 @@ echo "[GATE] T5 idempotency OK: exactly one emitted_event per (run,type)"
 # no PARKED node to retry). The clearArchive->emitted_event-clear behavior is unit-covered by RunStoreTest.
 # The call below is therefore BEST-EFFORT and NON-FATAL: if the retry endpoint accepts it and clears the
 # ledger, we assert that; otherwise we log and continue (idempotency above is the hard T5 assertion).
-RC=$(curl -s -o "$WORK/t5_retry.json" -w '%{http_code}' -X POST "$API/api/runs/$RID4B/retry" -H 'Content-Type: application/json' -d '{}')
+RC=$(curl -s -o "$WORK/t5_retry.json" -w '%{http_code}' -X POST "$API/api/runs/$RID4B/retry" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' -d '{}')
 if [ "$RC" = "200" ]; then
   sleep 3
   AFTER=$(emit_count "$RID4B" RECON_FAILED)

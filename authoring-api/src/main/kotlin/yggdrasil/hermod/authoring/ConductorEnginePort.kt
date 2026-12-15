@@ -38,6 +38,7 @@ class ConductorEnginePort(
         // Mirror ConductorCtl's start input: rows seed + workflowId placeholder + fault hooks.
         val ext = buildMap<String, Any?> {
             put("rows", emptyList<Any?>()); put("workflowId", "")
+            input.executionInstanceId?.let { put(CompLedger.INPUT_KEY, it) }   // R01 D10: keys the comp_ledger rows
             input.failAtBlockId?.let { put("_failAtBlockId", it) }
             if (input.slowMs > 0) put("_slowMs", input.slowMs.toString())
         }
@@ -75,17 +76,34 @@ class ConductorEnginePort(
         return ConductorNodeStates.nodeStates(main, comp)
     }
 
-    override fun queryCompensationTimeline(workflowId: String): List<CompensationEvent> =
-        ledger.readTimeline(workflowId).map {
+    // The timeline of the run's current execution: the id its input carries now (a full re-run replaced it), or
+    // the legacy id for a run started before R01. Earlier executions keep their own rows (R01 D10).
+    override fun queryCompensationTimeline(workflowId: String): List<CompensationEvent> {
+        val instance = starter.executionInstanceOf(workflowId) ?: CompLedger.legacyInstanceId(workflowId)
+        return ledger.readTimeline(instance).map {
             CompensationEvent(it.index, it.nodeId, it.blockId, it.version, it.outcome, it.atMillis)
         }
-    override fun signalRetry(workflowId: String, nodeId: String) {
-        // Conductor retry is whole-run (no PARKED node); nodeId is intentionally ignored. See design §2.1.
-        // The re-run reuses the SAME workflowId, so drop the failed attempt's compensation ledger first —
-        // else a clean re-run still reads the stale COMPENSATED rows (live timeline AND the durable archive).
-        ledger.clearForWorkflow(workflowId)
-        starter.rerunFromStart(workflowId)
     }
+
+    // Conductor retry is a whole-run re-run (no PARKED node), which R01 D4 makes a new execution.
+    override val retryStartsNewExecution: Boolean get() = true
+
+    override fun signalRetry(workflowId: String, nodeId: String) {
+        throw UnsupportedOperationException("a Conductor retry is a full re-run; use rerun with a new execution instance")
+    }
+
+    // The re-run reuses the SAME workflowId. Its rows go under the new execution id, so the earlier execution's
+    // compensation rows stay as they are (no clearForWorkflow, R01 D10).
+    override fun rerun(workflowId: String, executionInstanceId: String) {
+        try { starter.rerunFromStart(workflowId, executionInstanceId) }
+        catch (e: yggdrasil.hermod.conductor.RerunRefused) { throw yggdrasil.hermod.runtime.RetryRefused(e.message ?: "re-run refused") }
+    }
+
+    // A re-run keeps the workflowId, so it reached Conductor if the run's input now carries the instance id. A start
+    // gets its id from Conductor, so it is looked up by correlation id.
+    override fun findStarted(runIdHint: String?, workflowName: String, executionInstanceId: String): String? =
+        if (runIdHint != null) runIdHint.takeIf { starter.executionInstanceOf(it) == executionInstanceId }
+        else starter.findByExecutionInstance(parse(workflowName).first, executionInstanceId)
     override fun signalAbort(workflowId: String) {
         starter.abortWithCompensation(workflowId, reason = "operator abort")
     }

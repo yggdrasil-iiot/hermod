@@ -27,24 +27,33 @@ open class RunStore(private val connect: () -> Connection) {
         val finalStatus: String? = null,          // RAW engine status; null == not yet archived
         val completedAtEpochMs: Long? = null,
         val compOutcome: String? = null,          // NONE | COMPENSATED | COMP_FAILED
+        val executionInstanceId: String? = null,  // R01: the current execution instance (null for runs before R01)
     )
 
     /** Insert the run row. Idempotent: a re-used (caller-supplied) runId is a benign no-op, not an error. */
-    fun record(runId: String, name: String, version: String, paramsJson: String, engine: String = "temporal"): Unit = connect().use { c ->
+    fun record(runId: String, name: String, version: String, paramsJson: String, engine: String = "temporal",
+               executionInstanceId: String? = null): Unit = connect().use { c ->
         c.prepareStatement(
-            "INSERT INTO run_index(run_id,workflow_name,workflow_version,params_json,engine) " +
-            "VALUES(?,?,?,?,?) ON CONFLICT (run_id) DO NOTHING"
+            "INSERT INTO run_index(run_id,workflow_name,workflow_version,params_json,engine,execution_instance_id) " +
+            "VALUES(?,?,?,?,?,?) ON CONFLICT (run_id) DO NOTHING"
         ).use { ps ->
             ps.setString(1, runId); ps.setString(2, name); ps.setString(3, version); ps.setString(4, paramsJson)
-            ps.setString(5, engine)
+            ps.setString(5, engine); ps.setString(6, executionInstanceId)
             ps.executeUpdate()
+        }
+    }
+
+    /** R01: a full re-run replaced the run's execution instance. */
+    open fun setExecutionInstance(runId: String, executionInstanceId: String): Unit = connect().use { c ->
+        c.prepareStatement("UPDATE run_index SET execution_instance_id=? WHERE run_id=?").use { ps ->
+            ps.setString(1, executionInstanceId); ps.setString(2, runId); ps.executeUpdate()
         }
     }
 
     fun list(limit: Int = 200): List<Row> = connect().use { c ->
         c.prepareStatement(
             "SELECT run_id,workflow_name,workflow_version,params_json,started_at,engine," +
-            "final_status,completed_at,comp_outcome " +
+            "final_status,completed_at,comp_outcome,execution_instance_id " +
             "FROM run_index ORDER BY started_at DESC LIMIT ?"
         ).use { ps ->
             ps.setInt(1, limit)
@@ -55,7 +64,7 @@ open class RunStore(private val connect: () -> Connection) {
     open fun get(runId: String): Row? = connect().use { c ->
         c.prepareStatement(
             "SELECT run_id,workflow_name,workflow_version,params_json,started_at,engine," +
-            "final_status,completed_at,comp_outcome FROM run_index WHERE run_id=?"
+            "final_status,completed_at,comp_outcome,execution_instance_id FROM run_index WHERE run_id=?"
         ).use { ps ->
             ps.setString(1, runId)
             ps.executeQuery().use { rs -> if (rs.next()) rowOf(rs) else null }
@@ -156,7 +165,7 @@ open class RunStore(private val connect: () -> Connection) {
     fun archivedOrInFlight(graceMs: Long, limit: Int = 500): List<Row> = connect().use { c ->
         c.prepareStatement(
             "SELECT run_id,workflow_name,workflow_version,params_json,started_at,engine," +
-            "final_status,completed_at,comp_outcome FROM run_index " +
+            "final_status,completed_at,comp_outcome,execution_instance_id FROM run_index " +
             "WHERE final_status IS NULL OR completed_at > now() - (? * interval '1 millisecond') " +
             "ORDER BY started_at DESC LIMIT ?"
         ).use { ps -> ps.setLong(1, graceMs); ps.setInt(2, limit)
@@ -173,5 +182,6 @@ open class RunStore(private val connect: () -> Connection) {
         finalStatus = rs.getString("final_status"),
         completedAtEpochMs = rs.getTimestamp("completed_at")?.time,
         compOutcome = rs.getString("comp_outcome"),
+        executionInstanceId = rs.getString("execution_instance_id"),
     )
 }

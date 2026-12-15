@@ -65,7 +65,10 @@ fun main(args: Array<String>) {
                     }
                 }
             }
-            val input = mapOf("rows" to emptyList<Any?>(), "workflowId" to "") + extras
+            // The CLI has no execution ledger; it still gives each start its own execution instance id (R01 D10),
+            // which the workers need to key comp_ledger rows.
+            val input = mapOf("rows" to emptyList<Any?>(), "workflowId" to "",
+                CompLedger.INPUT_KEY to java.util.UUID.randomUUID().toString()) + extras
             val id = ConductorStarter(client).start(def.name, input)
             println("workflowId=$id")
         }
@@ -98,7 +101,7 @@ fun main(args: Array<String>) {
         }
         "retry" -> {
             val id = args.getOrNull(1) ?: ctlUsage()
-            val newId = ConductorStarter(client).rerunFromStart(id)
+            val newId = ConductorStarter(client).rerunFromStart(id, java.util.UUID.randomUUID().toString())
             println("retried workflowId=$newId")
         }
         "abort" -> {

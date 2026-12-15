@@ -23,28 +23,38 @@ class RunController(
     private val runStore: RunStore,
     private val router: EngineRouter,    // routes each call to the per-run engine's EnginePort (lazy per engine)
     private val reconciler: RunReconciler,   // durable archive: lazy reconcile on first terminal observation + isFrozen
+    private val executions: ExecutionService, // R01: execution instances + Idempotency-Key
 ) {
     private val log = org.slf4j.LoggerFactory.getLogger(RunController::class.java)
     private val mapper = jacksonObjectMapper()   // RunController had no Jackson mapper; needed to serialize params_json
 
     @PostMapping("/workflows/{name}/{version}/run")
     fun run(@PathVariable name: String, @PathVariable version: String,
+            @RequestHeader(name = ExecutionService.HEADER, required = false) key: String?,
             @RequestBody(required = false) req: RunRequest?): ResponseEntity<Any> {
+        if (key.isNullOrBlank()) return ExecutionService.keyRequired()              // R01 D5
         if (store.get(name, version) == null) return ResponseEntity.notFound().build()
-        val runId = req?.runId ?: UUID.randomUUID().toString()      // controller-side (request), not in a workflow
         val engine = req?.engine ?: "temporal"
-        // start returns the engine-effective workflowId (Conductor generates its own); record THAT id so queries resolve.
-        val id = router.port(engine).start(runId, WorkflowInput(
-            failAtBlockId = req?.failAtBlockId, slowMs = req?.slowMs ?: 0,
-            workflowName = "$name@$version", slowAtBlockId = null,
-            interactive = req?.interactive ?: false,
-        ))
-        try {
-            runStore.record(id, name, version, mapper.writeValueAsString(req ?: RunRequest()), engine)
-        } catch (e: Exception) {
-            log.warn("run {} started but was not recorded in run_index: {}", id, e.toString())
+        // Temporal takes the caller's workflow id; Conductor generates its own, so no id is known before the start.
+        val runIdHint = if (engine == "conductor") null else req?.runId ?: UUID.randomUUID().toString()
+        val wfName = "$name@$version"
+        val outcome = executions.start(key, "RUN", wfName, engine, runIdHint, wfName) { instanceId ->
+            // start returns the engine-effective workflowId (Conductor generates its own); record THAT id so queries resolve.
+            router.port(engine).start(runIdHint ?: UUID.randomUUID().toString(), WorkflowInput(
+                failAtBlockId = req?.failAtBlockId, slowMs = req?.slowMs ?: 0,
+                workflowName = wfName, slowAtBlockId = null,
+                interactive = req?.interactive ?: false,
+                executionInstanceId = instanceId,
+            ))
         }
-        return ResponseEntity.ok(mapOf("runId" to id))
+        if (outcome !is ExecutionService.Outcome.Started) return ExecutionService.refusal(outcome)
+        try {
+            runStore.record(outcome.runId, name, version, mapper.writeValueAsString(req ?: RunRequest()), engine,
+                outcome.executionInstanceId)
+        } catch (e: Exception) {
+            log.warn("run {} started but was not recorded in run_index: {}", outcome.runId, e.toString())
+        }
+        return ResponseEntity.ok(ExecutionService.body(outcome))
     }
 
     @GetMapping("/runs")
@@ -113,14 +123,17 @@ class RunController(
     @PostMapping("/runs/{runId}/reject")  fun reject(@PathVariable runId: String, @RequestBody(required = false) body: Map<String, String>?) {
         router.port(runStore.engineOf(runId)).signalReject(runId, body?.get("reason") ?: "rejected")
     }
+    // R01 D4: a Temporal retry resumes the run's execution; a Conductor retry is a full re-run as a new execution.
+    // Either way the run is alive again under the same runId, so ExecutionService drops the prior terminal archive
+    // (else the write-once final_status from the failed attempt masks the re-run as terminal). For Temporal a
+    // parked retry never went terminal (final_status is null), so that is a benign no-op.
     @PostMapping("/runs/{runId}/retry") fun retry(@PathVariable runId: String,
-                                                  @RequestBody(required = false) body: Map<String, String>?) {
-        router.port(runStore.engineOf(runId)).signalRetry(runId, body?.get("nodeId") ?: "")
-        // The run is alive again under the same runId (v0.6d Conductor whole-run retry reuses the workflowId).
-        // Drop any prior terminal archive so statusOrUnknown re-tracks it live — else the write-once final_status
-        // from the failed attempt masks the re-run as terminal and the gate's approve button never renders.
-        // For Temporal a parked retry never went terminal (final_status is null), so this is a benign no-op.
-        runStore.clearArchive(runId)
+                                                  @RequestHeader(name = ExecutionService.HEADER, required = false) key: String?,
+                                                  @RequestBody(required = false) body: Map<String, String>?): ResponseEntity<Any> {
+        if (key.isNullOrBlank()) return ExecutionService.keyRequired()              // R01 D5
+        val outcome = executions.retry(key, runId, body?.get("nodeId") ?: "")
+        return if (outcome is ExecutionService.Outcome.Started) ResponseEntity.ok(ExecutionService.body(outcome))
+               else ExecutionService.refusal(outcome)
     }
     @PostMapping("/runs/{runId}/abort") fun abort(@PathVariable runId: String) { router.port(runStore.engineOf(runId)).signalAbort(runId) }
 }

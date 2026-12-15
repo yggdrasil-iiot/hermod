@@ -187,7 +187,7 @@ start_run() { # $1=engine  $2=fail(true|false)  -> stdout: runId
   else body="{\"engine\":\"$engine\"}"; fi
   local out="$WORK/run_${engine}_${fail}.json"
   local code
-  code=$(curl -s -o "$out" -w '%{http_code}' -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" \
+  code=$(curl -s -o "$out" -w '%{http_code}' -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" \
     -H 'Content-Type: application/json' --data-binary "$body")
   [ "$code" = "200" ] || { echo "[GATE] start_run($engine,$fail) http=$code body=$(cat "$out")" >&2; return 1; }
   json_field "$out" runId
@@ -419,7 +419,7 @@ T6_FS0=$(psql_q "SELECT final_status FROM run_index WHERE run_id='$T6ID'")
 echo "[GATE] T6 archived (failed attempt) final_status=$T6_FS0"
 case "$T6_FS0" in *FAILED|*TERMINATED) ;; *) fail "T6 pre-retry final_status='$T6_FS0' not LIKE %FAILED or %TERMINATED" ;; esac
 # Retry: the endpoint signals the rerun AND clears the archive.
-RC=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$API/api/runs/$T6ID/retry")
+RC=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$API/api/runs/$T6ID/retry" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM")
 [ "$RC" = "200" ] || fail "T6 POST /retry expected 200, got $RC"
 echo "[GATE] T6 POST /retry http=$RC"
 # final_status must return to NULL (un-archived) so the re-run is tracked live again.

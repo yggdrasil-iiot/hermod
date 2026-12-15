@@ -94,7 +94,7 @@ class DagDiamondIT {
         ConductorItSupport.exec("INSERT INTO source_rows(id,val) VALUES ('r1','alpha'),('r2','beta')")
 
         val starter = ConductorStarter(client)
-        val workflowId = starter.start("dag-diamond", mapOf("rows" to emptyList<Any?>(), "workflowId" to ""))
+        val workflowId = starter.start("dag-diamond", mapOf("rows" to emptyList<Any?>(), "workflowId" to "", CompLedger.INPUT_KEY to java.util.UUID.randomUUID().toString()))
         assertTrue(workflowId.isNotBlank(), "start must return a workflowId")
 
         val wf: Workflow = starter.awaitTerminal(workflowId, timeoutMs = 120_000)

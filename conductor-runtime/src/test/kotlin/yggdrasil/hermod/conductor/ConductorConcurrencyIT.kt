@@ -61,7 +61,7 @@ class ConductorConcurrencyIT {
         ConductorItSupport.exec("INSERT INTO source_rows(id,val) VALUES ('r1','a'),('r2','b')")
         val starter = ConductorStarter(client)
         val id = starter.start("conc-fanout", mapOf(
-            "rows" to emptyList<Any?>(), "workflowId" to "",
+            "rows" to emptyList<Any?>(), "workflowId" to "", CompLedger.INPUT_KEY to java.util.UUID.randomUUID().toString(),
             "_slowMs" to "4000", "_slowAtBlockId" to "transform.map",
         ))
         val wf: Workflow = starter.awaitTerminal(id, timeoutMs = 120_000)
@@ -80,7 +80,7 @@ class ConductorConcurrencyIT {
         ConductorItSupport.exec("INSERT INTO source_rows(id,val) VALUES ('r1','a'),('r2','b')")
         val starter = ConductorStarter(client)
         val id = starter.start("conc-comp", mapOf(
-            "rows" to emptyList<Any?>(), "workflowId" to "", "_failAtBlockId" to "notify.email",
+            "rows" to emptyList<Any?>(), "workflowId" to "", CompLedger.INPUT_KEY to java.util.UUID.randomUUID().toString(), "_failAtBlockId" to "notify.email",
         ))
         val wf = starter.awaitTerminal(id, timeoutMs = 120_000)
         assertTrue(wf.status == Workflow.WorkflowStatus.FAILED || wf.status == Workflow.WorkflowStatus.TERMINATED,

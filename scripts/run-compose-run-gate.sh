@@ -141,7 +141,7 @@ grep -q "\[worker\] bound workflow diamond@1.0.0" "$WORKER_LOG" || fail "worker 
 echo "[GATE] worker poll-bound diamond@1.0.0 WITHOUT restart:"
 grep "\[worker\] bound workflow diamond@1.0.0" "$WORKER_LOG" | head -1
 
-RUN_CODE=$(curl -s -o "$WORK/run_diamond.json" -w '%{http_code}' -X POST "$API/api/workflows/diamond/1.0.0/run" -H 'Content-Type: application/json' --data-binary '{"runId":"gate-diamond-1"}')
+RUN_CODE=$(curl -s -o "$WORK/run_diamond.json" -w '%{http_code}' -X POST "$API/api/workflows/diamond/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' --data-binary '{"runId":"gate-diamond-1"}')
 echo "[GATE] run diamond http=$RUN_CODE body=$(cat "$WORK/run_diamond.json")"
 [ "$RUN_CODE" = "200" ] || fail "run diamond expected 200, got $RUN_CODE"
 curl -sf "$API/api/runs/gate-diamond-1?wait=true" -o "$WORK/wait_diamond.json" || fail "GET /api/runs/gate-diamond-1?wait=true failed"
@@ -165,7 +165,7 @@ echo "[GATE] save gated@1.0.0 http=$SAVE_G body=$(cat "$WORK/save_gated.json")"
 echo "[GATE] sleeping ${SLEEP_S}s for the worker to poll-bind gated@1.0.0..."
 sleep "$SLEEP_S"
 grep -q "\[worker\] bound workflow gated@1.0.0" "$WORKER_LOG" || fail "worker log missing '[worker] bound workflow gated@1.0.0'"
-RUN_G=$(curl -s -o "$WORK/run_gated.json" -w '%{http_code}' -X POST "$API/api/workflows/gated/1.0.0/run" -H 'Content-Type: application/json' --data-binary '{"runId":"gate-gated-1"}')
+RUN_G=$(curl -s -o "$WORK/run_gated.json" -w '%{http_code}' -X POST "$API/api/workflows/gated/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' --data-binary '{"runId":"gate-gated-1"}')
 echo "[GATE] run gated http=$RUN_G body=$(cat "$WORK/run_gated.json")"
 [ "$RUN_G" = "200" ] || fail "run gated expected 200, got $RUN_G"
 # poll until it shows RUNNING (parked at the actuate approval gate); substring-match (queryStatus returns

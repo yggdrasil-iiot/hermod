@@ -37,6 +37,7 @@ class AutoCorrectDispatcher(
     private val runStore: RunStore,
     private val workflowStore: WorkflowStore,
     private val router: EngineRouter,
+    private val executions: ExecutionService? = null,   // R01: null only in tests that build the dispatcher directly
 ) : OneShotSweep {
     private val log = LoggerFactory.getLogger(javaClass)
     // Same resolution as the worker (HERMOD_OPCUA_URL, else the site model's endpoint). Lazy so a bad
@@ -77,8 +78,18 @@ class AutoCorrectDispatcher(
             log.warn("{}@{} not deployed — cannot auto-dispatch {}", saga, sagaVersion, unit); return
         }
         val runId = "autocorrect-$unit-${UUID.randomUUID()}"
-        router.port("temporal").start(runId, WorkflowInput(workflowName = "$saga@$sagaVersion", interactive = false))
-        try { runStore.record(runId, saga, sagaVersion, "{\"unit\":\"$unit\",\"autocorrect\":true}", "temporal") }
+        val launch = { instanceId: String? ->
+            router.port("temporal").start(runId, WorkflowInput(workflowName = "$saga@$sagaVersion", interactive = false,
+                executionInstanceId = instanceId))
+        }
+        var instanceId: String? = null
+        if (executions == null) launch(null)
+        else when (val o = executions.start("autocorrect:$runId", "AUTOCORRECT", "$saga@$sagaVersion", "temporal",
+                                            runId, "$saga@$sagaVersion") { launch(it) }) {
+            is ExecutionService.Outcome.Started -> instanceId = o.executionInstanceId
+            else -> { log.warn("auto-dispatch for {} not started: {}", unit, o); return }   // e.g. another execution is active
+        }
+        try { runStore.record(runId, saga, sagaVersion, "{\"unit\":\"$unit\",\"autocorrect\":true}", "temporal", instanceId) }
         catch (e: Exception) { log.warn("dispatched {} but not recorded: {}", runId, e.toString()) }
         val started = try { correctionStore.insertPending(unit, runId, from, to, workflow) }
                       catch (e: Exception) { log.warn("insertPending {} failed: {}", runId, e.toString()); false }

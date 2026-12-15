@@ -136,3 +136,39 @@ CREATE INDEX IF NOT EXISTS drift_correction_unit_idx ON drift_correction(unit);
 -- R4 loose-ends: at most one in-flight (PENDING) correction per unit — DB-enforced dedup atomicity
 -- so two concurrent sweep drivers can't both dispatch. The losing insert gets SQLState 23505.
 CREATE UNIQUE INDEX IF NOT EXISTS drift_correction_one_pending ON drift_correction(unit) WHERE status='PENDING';
+
+-- R01 execution instances (docs/contracts/r01-execution-instance.md). Every start and every full re-run is one
+-- execution instance; a resume keeps the instance it resumes. runGeneration is a per-stream counter and is only
+-- issued when a stream is configured (HERMOD_STREAM_REGISTRY); without one, run_generation stays null.
+CREATE TABLE IF NOT EXISTS stream_counter (
+  stream_id       text   NOT NULL PRIMARY KEY,
+  last_generation bigint NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS execution_instance (
+  execution_instance_id text        NOT NULL PRIMARY KEY,
+  run_id                text,                     -- engine workflow id; null until a Conductor start answers
+  stream_id             text,                     -- null when no stream is configured
+  run_generation        bigint,                   -- null when stream_id is null
+  origin                text        NOT NULL,     -- START | RERUN
+  previous_instance_id  text,                     -- the instance a RERUN replaces
+  state                 text        NOT NULL,     -- PENDING_START | ACTIVE | ENDED | REFUSED
+  refusal               text,                     -- why a RERUN was not sent
+  created_at            timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (stream_id, run_generation)
+);
+CREATE INDEX IF NOT EXISTS execution_instance_run_idx ON execution_instance(run_id);
+-- D3: at most one non-terminal execution per stream.
+CREATE UNIQUE INDEX IF NOT EXISTS execution_instance_one_active ON execution_instance(stream_id)
+  WHERE stream_id IS NOT NULL AND state IN ('PENDING_START', 'ACTIVE');
+-- D5: request ids (Idempotency-Key). A repeated key returns the instance linked to it.
+CREATE TABLE IF NOT EXISTS execution_request (
+  scope                 text        NOT NULL,     -- stream id, or '-' when no stream is configured
+  idempotency_key       text        NOT NULL,
+  action                text        NOT NULL,     -- RUN | RETRY | RECONCILE | AUTOCORRECT
+  target                text        NOT NULL,     -- name@version for a start, the run id for a retry
+  execution_instance_id text        NOT NULL,
+  created_at            timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (scope, idempotency_key)
+);
+-- The run's current execution instance (the latest start or full re-run).
+ALTER TABLE run_index ADD COLUMN IF NOT EXISTS execution_instance_id text;

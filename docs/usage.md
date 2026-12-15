@@ -222,6 +222,7 @@ The canonical scenario to try is `ot-recipe-apply` (`sensorRead â†’ recordPlan â
 | `HERMOD_PLUGIN_DIR` | The directory where published plugin jars are stored and loaded from (stored as `<id>/<version>/<sha256>.jar`). Default `registry-store`, relative to the process's working directory. |
 | `HERMOD_PUBLISH_DISABLED` | Plugin publish switch. Setting `true` (or `1`) closes `POST /api/publish` with 403, so no new plugin code is accepted. Default: publish open. Read by the control plane. |
 | `HERMOD_BIND_ADDRESS` | The address the control plane listens on. Default `127.0.0.1` (loopback only). Read by the control plane. |
+| `HERMOD_STREAM_REGISTRY` | Path of a JSON file that names the deployment's stream (`{"version":1,"streams":[{"streamId":"...","group":"...","edge":"...","equipmentRef":"..."}]}`). Version 1 accepts exactly one stream, requires all four fields to be non-blank, and refuses unknown fields. A missing or invalid file stops the control plane at startup. Default: unset (no stream, no `runGeneration`, and no one-active-execution rule). Read by the control plane. |
 | `HERMOD_WORKFLOWS_DIR` | Optional directory of workflow YAML files loaded at start, next to the bundled `workflows/*.yaml`; a file with the same name replaces the bundled one. Workflows saved from the Compose tab are stored in Postgres (table `workflow_def`), not here. Read by the worker. |
 | `HERMOD_WF_POLL_MS` | How often, in ms, the worker polls Postgres for newly deployed workflow definitions (Temporal) or re-reads the registry for published plugin blocks (Conductor). Default 3000. Read by the Temporal and Conductor workers. |
 | `HERMOD_WORKER_NAME` | The name the worker prints in its log lines. Default `worker-1` (`conductor-worker-1` for the Conductor worker). Read by the worker and the Conductor worker. |
@@ -319,6 +320,22 @@ The Gradle daemon keeps the environment it started with, so a variable exported 
 ### Per-run engine
 
 Each run chooses its engine via `RunRequest.engine`, one of `"temporal"` or `"conductor"` (default `temporal`). The Console's run dialog sets this for you.
+
+### Request ids and execution instances
+
+`POST /api/workflows/{name}/{version}/run` and `POST /api/runs/{runId}/retry` require an `Idempotency-Key` header. Without it, they answer `400` `{"error":"idempotency-key-required"}`. Sending the same key again returns the execution it first started and starts nothing. Using the same key for a different workflow or run answers `422` `{"error":"idempotency-key-reused"}`. Sending a key whose first request is still being started answers `409` `{"error":"request-in-progress"}`. `POST /api/reconciliations` also accepts `Idempotency-Key`; without it, the request is keyed by its `reconciliationId`. The Console sends a fresh key for each operator action.
+
+Each start issues a UUID `executionInstanceId` before the engine is called. The run response is `{"runId", "executionInstanceId", "runGeneration"}`. When `HERMOD_STREAM_REGISTRY` is set, `runGeneration` counts up per stream and only one execution per stream may be non-terminal; a second start answers `409` `{"error":"execution-active"}`. When `HERMOD_STREAM_REGISTRY` is unset, there is no stream: each start still gets an `executionInstanceId`, `runGeneration` is omitted, and the one-active-execution rule does not apply.
+
+- Temporal retry resumes the parked node inside the same execution and keeps its `executionInstanceId`.
+- Conductor retry re-runs the whole workflow under the same `workflowId` as a new execution with a new `executionInstanceId` and the next `runGeneration`. The run must be terminal first (else `409` `{"error":"run-not-terminal"}`). If the new id is missing or equals the earlier one at send time, the re-run is not sent and answers `409` `{"error":"rerun-refused"}`.
+- Compensation records are kept per execution instance, so a re-run does not erase the earlier attempt's compensation record.
+
+```bash
+curl -X POST http://127.0.0.1:18090/api/workflows/diamond/1.0.0/run -H 'Content-Type: application/json' -H "Idempotency-Key: $(uuidgen)" -d '{}'
+```
+
+Contract: [contracts/r01-execution-instance.md](contracts/r01-execution-instance.md).
 
 ### Where things live
 

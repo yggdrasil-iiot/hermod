@@ -130,7 +130,7 @@ echo "[GATE] save ot-recipe-apply@1.0.0 http=$SAVE_R body=$(cat "$WORK/save_reci
 
 # ===========================================================================
 echo "[GATE] ===== Assert A: happy lighting + actuate gate + approve -> applyPLC DONE ====="
-RUN_A=$(curl -s -o "$WORK/run_happy.json" -w '%{http_code}' -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" -H 'Content-Type: application/json' --data-binary '{"engine":"conductor"}')
+RUN_A=$(curl -s -o "$WORK/run_happy.json" -w '%{http_code}' -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' --data-binary '{"engine":"conductor"}')
 echo "[GATE] run happy {engine:conductor} http=$RUN_A body=$(cat "$WORK/run_happy.json")"
 [ "$RUN_A" = "200" ] || fail "run happy (conductor) expected 200, got $RUN_A; body=$(cat "$WORK/run_happy.json")"
 HAPPY_ID=$(python - "$WORK/run_happy.json" <<'PY'
@@ -179,7 +179,7 @@ echo "[GATE] assert A PASS"
 
 # ===========================================================================
 echo "[GATE] ===== Assert B: failure money-shot — preflight FAILED, prior compensable COMPENSATED, actuate never fired ====="
-RUN_B=$(curl -s -o "$WORK/run_fail.json" -w '%{http_code}' -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" -H 'Content-Type: application/json' --data-binary '{"engine":"conductor","failAtBlockId":"transform.map"}')
+RUN_B=$(curl -s -o "$WORK/run_fail.json" -w '%{http_code}' -X POST "$API/api/workflows/ot-recipe-apply/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' --data-binary '{"engine":"conductor","failAtBlockId":"transform.map"}')
 echo "[GATE] run fail {engine:conductor, failAtBlockId:transform.map} http=$RUN_B body=$(cat "$WORK/run_fail.json")"
 [ "$RUN_B" = "200" ] || fail "run fail (conductor) expected 200, got $RUN_B; body=$(cat "$WORK/run_fail.json")"
 FAIL_ID=$(python - "$WORK/run_fail.json" <<'PY'

@@ -28,23 +28,27 @@ class CompensateWorker(
         val nodeId = inputData["_nodeId"] as? String ?: ""
         val blockId = inputData["_blockId"] as? String ?: ""   // retained: resolves the handler
         val version = inputData["_pinnedVersion"] as? String ?: ""
+        // R01 D9/D10: the failed execution's id; a run started before R01 carries none and its rows were migrated
+        // under the legacy id.
+        val executionInstanceId = (inputData["_executionInstanceId"] as? String)?.takeIf { it.isNotBlank() }
+            ?: CompLedger.legacyInstanceId(failedWorkflowId)
 
         task.ensureStatusForResult()
         val result = TaskResult(task)
 
         println("[conductor] compensate $blockId")
 
-        val row = ledger.readForCompensation(failedWorkflowId, nodeId)
+        val row = ledger.readForCompensation(executionInstanceId, nodeId)
         if (row != null) {
             val faultOn = System.getenv("HERMOD_FAULT_INJECT") != null
             try {
                 if (faultOn && ledger.isCompensateFaultArmed(blockId)) error("compensate fault injected for $blockId")
                 val block: Block = resolveHandler(blockId, version)
                 block.compensate(row.boundState, CompensationContext(runId = failedWorkflowId))
-                ledger.recordResult(failedWorkflowId, nodeId, "COMPENSATED", System.currentTimeMillis())
+                ledger.recordResult(executionInstanceId, nodeId, "COMPENSATED", System.currentTimeMillis())
             } catch (e: Exception) {
                 println("[conductor] compensate FAILED $blockId: ${e.message}")
-                ledger.recordResult(failedWorkflowId, nodeId, "FAILED", System.currentTimeMillis())
+                ledger.recordResult(executionInstanceId, nodeId, "FAILED", System.currentTimeMillis())
             }
         }
         result.status = TaskResult.Status.COMPLETED   // ALWAYS — best-effort, failureWorkflow continues

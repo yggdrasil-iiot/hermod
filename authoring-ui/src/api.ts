@@ -126,10 +126,16 @@ export async function getWorkflow(name: string, version: string): Promise<Workfl
   return asJson<WorkflowDef>(await fetch(`/api/workflows/${encodeURIComponent(name)}/${encodeURIComponent(version)}`));
 }
 
-/** POST /api/workflows/{name}/{version}/run → starts a run; returns {runId}. RunRequest tunes a demo (failAt/slowMs). */
-export async function runWorkflow(name: string, version: string, req: RunRequest): Promise<{ runId: string }> {
-  return asJson<{ runId: string }>(await fetch(`/api/workflows/${encodeURIComponent(name)}/${encodeURIComponent(version)}/run`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(req),
+/**
+ * Hermod requires a request id on every start and retry (R01 D5): a repeated id returns the execution it already
+ * started instead of starting another. One id per operator action.
+ */
+const idempotencyKey = () => ({ "Idempotency-Key": crypto.randomUUID() });
+
+/** POST /api/workflows/{name}/{version}/run → starts a run; returns {runId, executionInstanceId}. RunRequest tunes a demo (failAt/slowMs). */
+export async function runWorkflow(name: string, version: string, req: RunRequest): Promise<{ runId: string; executionInstanceId?: string }> {
+  return asJson<{ runId: string; executionInstanceId?: string }>(await fetch(`/api/workflows/${encodeURIComponent(name)}/${encodeURIComponent(version)}/run`, {
+    method: "POST", headers: { "Content-Type": "application/json", ...idempotencyKey() }, body: JSON.stringify(req),
   }));
 }
 
@@ -167,10 +173,10 @@ export async function rejectRun(runId: string, reason: string): Promise<void> {
   if (!res.ok) throw new ApiError(`${res.status} ${res.statusText}`, res.status);
 }
 
-/** POST /api/runs/{runId}/retry → re-attempt a PARKED node (interactive run). Throws ApiError on non-2xx. */
+/** POST /api/runs/{runId}/retry → re-attempt a PARKED node (Temporal) or re-run the whole run as a new execution (Conductor). Throws ApiError on non-2xx. */
 export async function retryNode(runId: string, nodeId: string): Promise<void> {
   const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/retry`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ nodeId }),
+    method: "POST", headers: { "Content-Type": "application/json", ...idempotencyKey() }, body: JSON.stringify({ nodeId }),
   });
   if (!res.ok) throw new ApiError(`${res.status} ${res.statusText}`, res.status);
 }

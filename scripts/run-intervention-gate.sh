@@ -103,7 +103,7 @@ echo "[GATE] worker poll-bound intervention@1.0.0 WITHOUT restart"
 echo "[GATE] ===== Assert 1: failure PARKS (interactive) instead of auto-compensating ====="
 psql_q "INSERT INTO fault_inject(block_id) VALUES ('transform.map') ON CONFLICT DO NOTHING" >/dev/null
 RUN_PARK="intv-park-1"
-curl -fsS -X POST "$API/api/workflows/intervention/1.0.0/run" -H 'Content-Type: application/json' \
+curl -fsS -X POST "$API/api/workflows/intervention/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' \
   -d "{\"runId\":\"$RUN_PARK\",\"interactive\":true}" >/dev/null || fail "start interactive run failed"
 PARKED=0; NS=""
 for i in $(seq 1 40); do
@@ -120,7 +120,7 @@ echo "[GATE] Assert 1 OK: failed node PARKED, run still RUNNING, nothing compens
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== Assert 2: operator RETRY recovers the run ====="
 psql_q "DELETE FROM fault_inject WHERE block_id='transform.map'" >/dev/null   # disarm (transient cause cleared)
-curl -fsS -X POST "$API/api/runs/$RUN_PARK/retry" -H 'Content-Type: application/json' -d '{"nodeId":"sink"}' >/dev/null || fail "retry signal failed"
+curl -fsS -X POST "$API/api/runs/$RUN_PARK/retry" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' -d '{"nodeId":"sink"}' >/dev/null || fail "retry signal failed"
 curl -fsS "$API/api/runs/$RUN_PARK?wait=true" | grep -q '"completed":true' || fail "run did not complete after retry"
 curl -fsS "$API/api/runs/$RUN_PARK/nodes" | grep -q '"sink":"DONE"' || fail "sink not DONE after retry"
 [ "$(psql_q "SELECT count(*) FROM target_rows")" != "0" ] || fail "expected upstream upsert rows to persist through retry"
@@ -131,7 +131,7 @@ echo "[GATE] ===== Assert 3: operator ABORT unwinds (reverse-topo compensation) 
 psql_q "TRUNCATE target_rows" >/dev/null
 psql_q "INSERT INTO fault_inject(block_id) VALUES ('transform.map') ON CONFLICT DO NOTHING" >/dev/null   # re-arm
 RUN_ABORT="intv-abort-1"
-curl -fsS -X POST "$API/api/workflows/intervention/1.0.0/run" -H 'Content-Type: application/json' \
+curl -fsS -X POST "$API/api/workflows/intervention/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' \
   -d "{\"runId\":\"$RUN_ABORT\",\"interactive\":true}" >/dev/null || fail "start abort-run failed"
 PARKED2=0
 for i in $(seq 1 40); do
@@ -150,7 +150,7 @@ echo "[GATE] Assert 3 OK: abort -> reverse-topo compensation, target_rows cleane
 echo "[GATE] ===== Assert 4: non-interactive run still AUTO-compensates (no operator, no hang) ====="
 psql_q "TRUNCATE target_rows" >/dev/null
 RUN_AUTO="intv-auto-1"
-curl -fsS -X POST "$API/api/workflows/intervention/1.0.0/run" -H 'Content-Type: application/json' \
+curl -fsS -X POST "$API/api/workflows/intervention/1.0.0/run" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' \
   -d "{\"runId\":\"$RUN_AUTO\",\"failAtBlockId\":\"transform.map\"}" >/dev/null || fail "start non-interactive run failed"
 curl -fsS "$API/api/runs/$RUN_AUTO?wait=true" | grep -q '"completed":false' || fail "non-interactive failing run should auto-compensate to completed=false"
 curl -fsS "$API/api/runs/$RUN_AUTO/nodes" | grep -q '"mid":"COMPENSATED"' || fail "non-interactive run should auto-compensate mid"

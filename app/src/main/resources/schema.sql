@@ -1,8 +1,11 @@
 CREATE TABLE IF NOT EXISTS source_rows (id text PRIMARY KEY, val text);
 CREATE TABLE IF NOT EXISTS target_rows (id text PRIMARY KEY, val text);
+-- Empty test database only: this drops the ledger. To upgrade a database that holds rows, run
+-- conductor-runtime/src/main/resources/comp-ledger-r01.sql instead (the Conductor worker runs it at startup).
 DROP TABLE IF EXISTS comp_ledger;
 CREATE TABLE comp_ledger (
-  workflow_id text    NOT NULL,
+  execution_instance_id text NOT NULL,   -- R01: the execution the row belongs to
+  workflow_id text    NOT NULL,          -- the Conductor workflow id, for diagnosis
   node_id     text    NOT NULL,
   block_id    text    NOT NULL,
   version     text    NOT NULL,
@@ -11,8 +14,9 @@ CREATE TABLE comp_ledger (
   outcome     text,            -- v0.6c: 'COMPENSATED' | 'FAILED' (null until compensated)
   at_millis   bigint,          -- v0.6c: epoch millis the compensation step finished
   idx         int,             -- v0.6c: 0-based reverse-topo execution order
-  PRIMARY KEY (workflow_id, node_id)
+  PRIMARY KEY (execution_instance_id, node_id)
 );
+CREATE INDEX IF NOT EXISTS comp_ledger_workflow_idx ON comp_ledger(workflow_id);
 -- v0.4b/c: test-only fault toggle. When HERMOD_FAULT_INJECT is set on the worker, BlockActivitiesImpl throws a
 -- permanent failure for any (block_id, phase) present here. phase distinguishes a forward fault (v0.4b, operator
 -- retry proof) from a compensate fault (v0.4c, best-effort timeline proof). DROP+CREATE because a bare CREATE IF

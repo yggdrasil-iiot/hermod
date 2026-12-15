@@ -63,18 +63,28 @@ class ForwardWorker(
         val namedInputs: Map<String, List<Record>> =
             if (isMulti) inputNames.associateWith { asRows(inputData[it]) } else emptyMap()
         val failAtBlockId = inputData["_failAtBlockId"] as? String
+        val executionInstanceId = (inputData["_executionInstanceId"] as? String)?.takeIf { it.isNotBlank() }
+        val compensable = isCompensable(blockId, version)
 
         val block: Block = resolveHandler(blockId, version)
         task.ensureStatusForResult()
         val result = TaskResult(task)
+
+        // R01 D10: a compensable step's ledger row must name its execution. Without the id the row could not be
+        // told apart from another execution under the same workflowId, so the step does not run at all.
+        if (compensable && executionInstanceId == null) {
+            result.status = TaskResult.Status.FAILED_WITH_TERMINAL_ERROR
+            result.reasonForIncompletion = "missing executionInstanceId in the workflow input"
+            return result
+        }
 
         return try {
             println("[conductor] forward $blockId")
             val out = block.forward(BlockInput(rows = rows, namedInputs = namedInputs, failAtBlockId = failAtBlockId, slowMs = slowMs, runId = task.workflowInstanceId))
 
             // Append to ledger if compensable (before reporting completion for crash safety)
-            if (isCompensable(blockId, version)) {
-                ledger.append(task.workflowInstanceId, nodeId, blockId, version, out.boundState)
+            if (compensable) {
+                ledger.append(executionInstanceId!!, task.workflowInstanceId, nodeId, blockId, version, out.boundState)
             }
 
             // Publish output under the wired output name
