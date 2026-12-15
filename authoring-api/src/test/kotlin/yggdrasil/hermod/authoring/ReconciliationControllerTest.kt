@@ -109,4 +109,17 @@ class ReconciliationControllerTest {
             .andExpect(status().isConflict).andExpect(jsonPath("$.error").value("canonical-tampered"))
         verify(temporal, never()).start(anyNonNull(), anyNonNull())
     }
+
+    @Test fun `refused attestation rejected 409 with its reason, no run started`() {
+        given(canonical.byKey("recipe.rpmSetpoint")).willReturn(rpm)
+        given(workflowStore.get("ot-recipe-stage-activate", "1.0.0"))
+            .willReturn(yggdrasil.hermod.core.WorkflowDef("ot-recipe-stage-activate", emptyList()))
+        given(provenance.resolve()).willReturn(ProvenanceService.Result.AttestationRefused("no signature verifies"))
+        mvc.perform(post("/api/reconciliations").contentType(MediaType.APPLICATION_JSON)
+            .content("""{"nodes":["recipe.rpmSetpoint"],"source":"x"}"""))
+            .andExpect(status().isConflict)
+            .andExpect(jsonPath("$.error").value("canonical-attestation-refused"))
+            .andExpect(jsonPath("$.reason").value("no signature verifies"))
+        verify(temporal, never()).start(anyNonNull(), anyNonNull())
+    }
 }
