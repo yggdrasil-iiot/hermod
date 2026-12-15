@@ -18,6 +18,15 @@
 #                         DENY above-max, no new APPLY for that publish.
 #   T5 fail-closed      : bridge down -> hermod ncmd write times out -> run does NOT complete, no
 #                         partial (opcua.call CONFIRMED==0; worker logs an ncmd timeout / permanent fail).
+#   T6 unsigned         : with Heimdall's REQUIRE_SIGNED_COMMAND on, an in-range Rpm write published
+#                         WITHOUT sub/sig -> DENY command.unsigned, no new APPLY.
+#
+# Signing: Heimdall runs with REQUIRE_SIGNED_COMMAND=on against a copy of bifrost's heimdall/registry whose
+# identity/authorized-keys.jsonl registers recipe-writer (the principal policy.json grants), keyed with
+# Bifrost's own `identity keygen`. hermod signs every write and call as recipe-writer
+# (HERMOD_COMMAND_PRINCIPAL / HERMOD_COMMAND_KEY_FILE), and the T3/T4 rogue publishes are signed with the
+# same key, so their denials come from the edge policy, not from a missing signature.
+# REQUIRE_SIGNED_ACTIVATION is named off: this gate binds no governed activation (no ACTIVATION_TARGET).
 #
 # Run from the hermod repo root with the stack up + a bifrost checkout (Maven builds the Heimdall jar):
 #   docker compose up -d
@@ -153,27 +162,39 @@ seed_canonical
 # ---------------------------------------------------------------------------
 echo "[GATE] step 4: build + start Heimdall (bifrost: bifrost-heimdall.jar) + wait for [BRIDGE] ready"
 # Always (re)package so the gate never runs a stale jar against the checked-out heimdall sources.
-( cd "$BIFROST_DIR" && mvn -q -pl heimdall -am -DskipTests package ) >"$WORK/heimdall-build.log" 2>&1 || { tail -40 "$WORK/heimdall-build.log"; fail "Heimdall build failed (see $WORK/heimdall-build.log)"; }
+( cd "$BIFROST_DIR" && mvn -q -pl heimdall,gates -am -DskipTests package ) >"$WORK/heimdall-build.log" 2>&1 || { tail -40 "$WORK/heimdall-build.log"; fail "Heimdall build failed (see $WORK/heimdall-build.log)"; }
 [ -f "$BIFROST_DIR/heimdall/target/bifrost-heimdall.jar" ] || fail "heimdall/target/bifrost-heimdall.jar missing after build"
+# The edge's trust anchor: a copy of bifrost's registry (never written in the bifrost checkout) plus
+# recipe-writer's key from Bifrost's own keygen. The private key stays under $WORK.
+HREG="$WORK/heimdall-registry"; HKEYS="$WORK/heimdall-keys"
+rm -rf "$HREG" "$HKEYS"; cp -r "$BIFROST_DIR/heimdall/registry" "$HREG"; mkdir -p "$HREG/identity" "$HKEYS"
+java -jar "$(native_path "$BIFROST_DIR/gates/target/bifrost-gates.jar")" identity keygen recipe-writer \
+  --out "$(native_path "$(pwd)/$HKEYS")" 2>>"$WORK/heimdall-build.log" | head -1 > "$HREG/identity/authorized-keys.jsonl"
+grep -q '"recipe-writer"' "$HREG/identity/authorized-keys.jsonl" || fail "recipe-writer was not registered in the edge's trust anchor"
+[ -f "$HKEYS/recipe-writer.key" ] || fail "keygen wrote no recipe-writer.key"
+SIGN_KEY="$(native_path "$(pwd)/$HKEYS/recipe-writer.key")"
 kill_bridge   # mop up an orphan from a prior aborted run before claiming the same MQTT client id
 rm -rf "$WORK/command-ledger"   # Heimdall keeps its bdSeq and command ledger here (required)
 : > "$BRIDGE_LOG"
 MQTT_URL="$HERMOD_MQTT_URL" OPCUA_URL="$HERMOD_OPCUA_URL" SPB_GROUP="$HERMOD_SPB_GROUP" SPB_EDGE="$HERMOD_SPB_EDGE" \
-  POLICY_PATH="$(native_path "$BIFROST_DIR/heimdall/registry/policy.json")" \
-  REGISTRY_PATH="$(native_path "$BIFROST_DIR/heimdall/registry")" \
-  CONFORMANCE_PATH="$(native_path "$BIFROST_DIR/heimdall/registry/conformance/Line1-Mixer/1.0.0.json")" \
+  POLICY_PATH="$(native_path "$(pwd)/$HREG/policy.json")" \
+  REGISTRY_PATH="$(native_path "$(pwd)/$HREG")" \
+  CONFORMANCE_PATH="$(native_path "$(pwd)/$HREG/conformance/Line1-Mixer/1.0.0.json")" \
   COMMAND_LEDGER_PATH="$(native_path "$(pwd)/$WORK/command-ledger")" \
+  REQUIRE_SIGNED_COMMAND=on REQUIRE_SIGNED_ACTIVATION=off \
   java -jar "$HEIMDALL_JAR" >"$BRIDGE_LOG" 2>&1 &
 BRIDGE_PID=$!
 wait_for_log "$BRIDGE_LOG" "\[BRIDGE\] ready" 90 || { cat "$BRIDGE_LOG" 2>/dev/null || true; fail "Heimdall did not reach '[BRIDGE] ready'"; }
 grep -q "\[BRIDGE\] enforcement = enforcing" "$BRIDGE_LOG" || fail "Heimdall is not enforcing — the deny assertions below would prove nothing"
+grep -q "\[BRIDGE\] REQUIRE_SIGNED_COMMAND on" "$BRIDGE_LOG" || fail "Heimdall did not announce REQUIRE_SIGNED_COMMAND on"
 echo "[GATE] Heimdall ready, enforcing (pid tree $BRIDGE_PID)"
 
 # ---------------------------------------------------------------------------
 echo "[GATE] step 5: build + start worker (HERMOD_APPLY_MODE=ncmd) then API"
 ./gradlew -q --no-daemon :app:build -x test :authoring-api:build -x test >/dev/null
 : > "$WORKER_LOG"
-HERMOD_WORKER_NAME=r2ncmd-w ./gradlew -q --no-daemon :app:run >"$WORKER_LOG" 2>&1 &
+HERMOD_WORKER_NAME=r2ncmd-w HERMOD_COMMAND_PRINCIPAL=recipe-writer HERMOD_COMMAND_KEY_FILE="$SIGN_KEY" \
+  ./gradlew -q --no-daemon :app:run >"$WORKER_LOG" 2>&1 &
 wait_for_log "$WORKER_LOG" "starting; polling" 60 || fail "worker did not reach 'starting; polling'"
 echo "[GATE] worker up (ncmd apply mode)"
 
@@ -204,9 +225,9 @@ reconcile() {  # $1=reconciliationId $2=proposalRef
     -d "{\"reconciliationId\":\"$1\",\"nodes\":[\"recipe.rpmSetpoint\"],\"source\":\"r2-ncmd-gate\",\"proposalRef\":\"$2\"}"
 }
 apply_count() { grep -c "\[BRIDGE\] APPLY cmd=$1" "$BRIDGE_LOG" 2>/dev/null || echo 0; }
-rogue() {  # $1=nodeId $2=value $3=dataType — Heimdall's own single-metric NCMD publisher, bypassing hermod
+rogue() {  # $1=nodeId $2=value $3=dataType [extra RogueNcmd args] — Heimdall's own single-metric NCMD publisher, bypassing hermod
   MQTT_URL="$HERMOD_MQTT_URL" SPB_GROUP="$HERMOD_SPB_GROUP" SPB_EDGE="$HERMOD_SPB_EDGE" \
-    java -cp "$HEIMDALL_JAR" yggdrasil.bifrost.heimdall.RogueNcmd "$1" "$2" "$3" >>"$ROGUE_LOG" 2>&1 || fail "rogue publish ($1 $2 $3) failed (see $ROGUE_LOG)"
+    java -cp "$HEIMDALL_JAR" yggdrasil.bifrost.heimdall.RogueNcmd "$@" >>"$ROGUE_LOG" 2>&1 || fail "rogue publish ($1 $2 $3) failed (see $ROGUE_LOG)"
 }
 
 # ---------------------------------------------------------------------------
@@ -221,6 +242,7 @@ wait_node "$RID1" activateRecipe AWAITING_APPROVAL || fail "T1 never reached the
 [ "$(aud opcua.write WRITTEN)" -ge 1 ] || fail "T1 expected opcua.write WRITTEN>=1 before the gate, got $(aud opcua.write WRITTEN)"
 curl -fsS -X POST "$API/api/runs/$RID1/approve" >/dev/null || fail "T1 approve failed"
 curl -fsS "$API/api/runs/$RID1?wait=true" | grep -q '"completed":true' || fail "T1 did not complete after approve"
+grep -q "\[hermod\] ncmd commands are signed as recipe-writer" "$WORKER_LOG" || fail "T1 the worker did not sign its NCMD commands"
 [ "$(aud opcua.write WRITTEN)"  -ge 1 ] || fail "T1 expected opcua.write WRITTEN>=1, got $(aud opcua.write WRITTEN)"
 [ "$(aud opcua.call CONFIRMED)" = "1" ] || fail "T1 expected opcua.call CONFIRMED=1, got $(aud opcua.call CONFIRMED)"
 echo "[GATE] T1 OK: write+activate confirmed THROUGH Heimdall (NCMD -> OPC-UA)"
@@ -258,7 +280,7 @@ echo "[GATE] T2 OK: veto compensated over the same NCMD channel (RESTORE); activ
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== T3: rogue — direct NCMD for a deny-by-default node -> bridge DENY, no APPLY ====="
 SECRET_NODE="ns=2;s=Recipe/Secret"
-rogue "$SECRET_NODE" 1.0 Double
+rogue "$SECRET_NODE" 1.0 Double --sign recipe-writer "$SIGN_KEY"
 sleep 3   # let the bridge process the inbound NCMD off its callback thread and log
 grep -q "\[BRIDGE\] DENY cmd=$SECRET_NODE" "$BRIDGE_LOG" || fail "T3 bridge did not DENY the rogue deny-by-default node $SECRET_NODE"
 if grep -q "\[BRIDGE\] APPLY cmd=$SECRET_NODE" "$BRIDGE_LOG"; then fail "T3 bridge APPLIED a deny-by-default node — edge authz breached"; fi
@@ -269,12 +291,22 @@ echo "[GATE] ===== T4: defense-in-depth — rogue Rpm=9999 (allowed node, out of
 # The APPLY log line does NOT carry the value, and T1 legitimately APPLYed Rpm; so prove "not applied"
 # by an APPLY-count delta captured immediately around THIS rogue publish (must not increase).
 APPLY_BEFORE=$(apply_count "$RPM_NODE")
-rogue "$RPM_NODE" 9999 Double
+rogue "$RPM_NODE" 9999 Double --sign recipe-writer "$SIGN_KEY"
 sleep 3
 grep -qE "\[BRIDGE\] DENY cmd=$RPM_NODE .*above-max" "$BRIDGE_LOG" || fail "T4 bridge did not DENY Rpm=9999 as above-max"
 APPLY_AFTER=$(apply_count "$RPM_NODE")
 [ "$APPLY_AFTER" = "$APPLY_BEFORE" ] || fail "T4 an APPLY for $RPM_NODE appeared after the out-of-range rogue (before=$APPLY_BEFORE after=$APPLY_AFTER) — defense-in-depth breached"
 echo "[GATE] T4 OK: out-of-EURange rogue denied at the edge (above-max), no new APPLY"
+
+# ---------------------------------------------------------------------------
+echo "[GATE] ===== T6: unsigned — an in-range Rpm write without sub/sig -> DENY command.unsigned, no APPLY ====="
+APPLY_BEFORE=$(apply_count "$RPM_NODE")
+rogue "$RPM_NODE" 1600 Double
+sleep 3
+grep -qE "\[BRIDGE\] DENY cmd=$RPM_NODE val=1600(\.0)? reason=command.unsigned" "$BRIDGE_LOG" || fail "T6 bridge did not DENY the unsigned Rpm=1600 as command.unsigned"
+APPLY_AFTER=$(apply_count "$RPM_NODE")
+[ "$APPLY_AFTER" = "$APPLY_BEFORE" ] || fail "T6 an APPLY for $RPM_NODE appeared after the unsigned publish (before=$APPLY_BEFORE after=$APPLY_AFTER)"
+echo "[GATE] T6 OK: unsigned in-range write denied at the edge (command.unsigned), no new APPLY"
 
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== T5: fail-closed — bridge down -> hermod ncmd write times out -> no completion, no partial ====="
