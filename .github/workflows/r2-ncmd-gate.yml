@@ -1,0 +1,87 @@
+# The R2 NCMD gate (scripts/run-r2-ncmd-gate.sh) on Linux: hermod's stack (Postgres, Temporal,
+# Conductor), a bifrost checkout that provides Heimdall, the command policy and the HiveMQ CE
+# compose service, and the embedded OPC UA sim. It runs by hand with any bifrost ref, and on PRs
+# that change the gate or its helpers (against bifrost main). versions.txt names the two commits
+# and the images that ran, so a result can be tied to the exact combination.
+name: r2 NCMD gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      bifrost_ref:
+        description: bifrost commit, branch or tag to test against
+        required: true
+        default: main
+  pull_request:
+    paths:
+      - scripts/run-r2-ncmd-gate.sh
+      - scripts/run-add-block-gate.sh
+      - scripts/lib/**
+      - .github/workflows/r2-ncmd-gate.yml
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: r2 NCMD gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      BIFROST_REF: ${{ inputs.bifrost_ref || 'main' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: hermod
+
+      - uses: actions/checkout@v4
+        with:
+          repository: yggdrasil-iiot/bifrost
+          ref: ${{ env.BIFROST_REF }}
+          path: bifrost
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: temurin
+
+      - name: Start hermod's stack
+        working-directory: hermod
+        run: |
+          docker compose up -d postgres temporal conductor
+          for i in $(seq 1 60); do
+            docker compose exec -T temporal temporal operator cluster health --address temporal:7233 >/dev/null 2>&1 && break
+            sleep 5
+          done
+          docker compose exec -T temporal temporal operator cluster health --address temporal:7233
+          bash scripts/init-db.sh
+
+      - name: Publish the example plugin (the gate's precondition)
+        working-directory: hermod
+        run: bash scripts/run-add-block-gate.sh
+
+      - name: R2 NCMD gate
+        working-directory: hermod
+        run: BIFROST_DIR="$GITHUB_WORKSPACE/bifrost" bash scripts/run-r2-ncmd-gate.sh
+
+      - name: Record versions
+        if: always()
+        run: |
+          {
+            echo "hermod=$(git -C hermod rev-parse HEAD)"
+            echo "bifrost=$(git -C bifrost rev-parse HEAD)"
+            echo "bifrost_ref=$BIFROST_REF"
+            docker images --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}' \
+              | grep -E 'hivemq|postgres|temporal|conductor' || true
+          } | tee versions.txt | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs and versions
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-ncmd-gate
+          path: |
+            versions.txt
+            hermod/build/r2-ncmd-gate/*.log
+            /tmp/gate-worker.log
+          if-no-files-found: warn
