@@ -91,6 +91,7 @@ open class RunStore(private val connect: () -> Connection) {
      * Un-archive a run so it is tracked live again: clear the terminal record + drop the node/comp snapshots,
      * all in one tx. Called when a run is RE-RUN under the same runId (v0.6d Conductor whole-run retry reuses
      * the workflowId): otherwise the write-once final_status from the prior terminal masks the re-run forever.
+     * Governance events are history and stay: they belong to an execution instance, and a re-run is a new one (R01).
      */
     fun clearArchive(runId: String): Unit = connect().use { c ->
         c.autoCommit = false
@@ -100,7 +101,6 @@ open class RunStore(private val connect: () -> Connection) {
             ).use { it.setString(1, runId); it.executeUpdate() }
             c.prepareStatement("DELETE FROM run_node_state WHERE run_id=?").use { it.setString(1, runId); it.executeUpdate() }
             c.prepareStatement("DELETE FROM run_comp_event WHERE run_id=?").use { it.setString(1, runId); it.executeUpdate() }
-            c.prepareStatement("DELETE FROM emitted_event WHERE run_id=?").use { it.setString(1, runId); it.executeUpdate() }
             c.commit()
         } catch (e: Exception) { c.rollback(); throw e } finally { c.autoCommit = true }
     }

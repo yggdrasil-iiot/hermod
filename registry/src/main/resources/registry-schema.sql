@@ -58,7 +58,8 @@ CREATE TABLE IF NOT EXISTS run_comp_event (
   PRIMARY KEY (run_id, idx)
 );
 
--- Outbound governance-event dedup (spec 2026-07-01). Write-once (run_id,event_type).
+-- Outbound governance-event dedup (spec 2026-07-01). Write-once (run_id,event_type). Superseded by governance_event
+-- (R01, below): nothing writes or sends these rows any more; they are kept as history.
 CREATE TABLE IF NOT EXISTS emitted_event (
   run_id     TEXT   NOT NULL,
   event_type TEXT   NOT NULL,   -- RECONCILING | CONFIRMED | RECON_FAILED
@@ -172,3 +173,31 @@ CREATE TABLE IF NOT EXISTS execution_request (
 );
 -- The run's current execution instance (the latest start or full re-run).
 ALTER TABLE run_index ADD COLUMN IF NOT EXISTS execution_instance_id text;
+
+-- R01 governance events (D6, D8). Replaces emitted_event for new events; emitted_event rows stay as history and are
+-- never sent again (D9). position is gapless per scope (stream id, or '-' without a stream): it is taken from
+-- event_counter in the row's own transaction with the counter row locked. Each execution instance has at most one
+-- RECONCILING row and one terminal row (CONFIRMED or RECON_FAILED).
+CREATE TABLE IF NOT EXISTS event_counter (
+  scope         text   NOT NULL PRIMARY KEY,
+  last_position bigint NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS governance_event (
+  event_id              text        NOT NULL PRIMARY KEY,   -- UUID issued at first store, reused for every resend
+  scope                 text        NOT NULL,
+  position              bigint      NOT NULL,
+  execution_instance_id text        NOT NULL,
+  run_id                text        NOT NULL,
+  run_generation        bigint,                             -- null when no stream is configured
+  event_type            text        NOT NULL,               -- RECONCILING | CONFIRMED | RECON_FAILED
+  terminal              boolean     NOT NULL,
+  event_sequence        int         NOT NULL,               -- 1 RECONCILING, 2 terminal
+  occurred_at           bigint      NOT NULL,               -- epoch ms of the decision; never the resend time
+  schema_version        int         NOT NULL,
+  event_json            text        NOT NULL,
+  published_at          bigint,                             -- hand-off to a connected MQTT client
+  created_at            timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (scope, position),
+  UNIQUE (execution_instance_id, terminal)
+);
+CREATE INDEX IF NOT EXISTS governance_event_unpublished ON governance_event(scope, position) WHERE published_at IS NULL;

@@ -10,24 +10,24 @@
 # byte-identical to run-opcua-gate.sh; only :authoring-api gains the HERMOD_EMIT_MODE-gated emit surface.
 #
 # This environment has NO mosquitto CLI, so the gate asserts via OBSERVABLE STATE (twin /api/drift + the
-# hermod emitted_event ledger + command_audit), and uses an in-repo Paho+Tahu probe (:opcua:emitProbe) for
+# hermod governance_event ledger + command_audit), and uses an in-repo Paho+Tahu probe (:opcua:emitProbe) for
 # the raw Sparkplug wire assertions (NBIRTH order + rebirth) instead of an MQTT sniffer.
 #
 # Asserts:
 #   T1 happy  : inject drift -> twin DETECTED -> reconcile -> approve -> command_audit CONFIRMED +
-#               emitted_event CONFIRMED (hermod emitted) + wait_no_drift (field reconciled -> finding gone).
+#               governance_event CONFIRMED (hermod emitted) + wait_no_drift (field reconciled -> finding gone).
 #               NOTE: RECONCILING is NOT asserted — the reconcile saga's human gate reports node-state
 #               "AWAITING_APPROVAL" (SagaWorkflowImpl.kt:75, B1; the emitter's inFlight counts it), not "PARKED", so the emitter's parked() guard never
 #               fires RECONCILING for this flow (see the CONTROLLER note at T1). The faithful twin-CONSUMES
 #               proof is T2.
-#   T2 veto   : fresh drift -> reconcile -> reject -> opcua.write RESTORED + emitted_event RECON_FAILED +
+#   T2 veto   : fresh drift -> reconcile -> reject -> opcua.write RESTORED + governance_event RECON_FAILED +
 #               twin finding reconciliation.state=="RECONCILING_FAILED" with the hermod runId (the twin
 #               HOST received + applied the RECON_FAILED NDATA) + drift PERSISTS.
 #   T3 host   : from the :opcua:emitProbe capture, an NBIRTH line precedes any NDATA line (Sparkplug host
 #               rule); a Node Control/Rebirth NCMD (emitProbe rebirth) yields a fresh NBIRTH line.
 #   T4 failopen: stop the broker mid-run -> the saga STILL reaches terminal (command_audit CONFIRMED, run
 #               terminal) with emit dropped; restart broker -> a fresh veto run's twin annotation resumes.
-#   T5 idem   : exactly one emitted_event row per (run,event_type); retry path (POST /runs/{id}/retry).
+#   T5 idem   : exactly one terminal governance_event row per execution instance; retry path (POST /runs/{id}/retry).
 #
 # Run from the hermod repo root with the main stack up (postgres+temporal ALREADY RUNNING) + a twin checkout:
 #   docker compose up -d          # (postgres 15432 + temporal 7233 — reused, NOT restarted here)
@@ -132,11 +132,11 @@ CANON="$(native_path "$(pwd)/model/recipe-setpoints.yaml")"
 echo "[GATE] db=$HERMOD_DB_URL ; opcua=$HERMOD_OPCUA_URL ; mqtt=$MQTT_TCP ; group/edge=$HERMOD_EMIT_GROUP/$HERMOD_EMIT_EDGE ; twin=$TWIN_DIR"
 
 # ---------------------------------------------------------------------------
-echo "[GATE] step 0: schemas (registry incl. emitted_event + app command_audit/source_rows/target_rows) + fault_inject + reset"
+echo "[GATE] step 0: schemas (registry incl. governance_event + app command_audit/source_rows/target_rows) + fault_inject + reset"
 docker compose exec -T postgres psql -U hermod -d hermod < registry/src/main/resources/registry-schema.sql >/dev/null
 docker compose exec -T postgres psql -U hermod -d hermod < app/src/main/resources/schema.sql >/dev/null
 psql_q "DROP TABLE IF EXISTS fault_inject; CREATE TABLE fault_inject (block_id text NOT NULL, phase text NOT NULL DEFAULT 'forward', PRIMARY KEY (block_id, phase))" >/dev/null
-psql_q "TRUNCATE target_rows, source_rows, workflow_def, run_index, fault_inject, command_audit, emitted_event" >/dev/null
+psql_q "TRUNCATE target_rows, source_rows, workflow_def, run_index, fault_inject, command_audit, governance_event, event_counter" >/dev/null
 echo "[GATE] schemas ensured; state reset (postgres+temporal reused from the main compose — not restarted)"
 
 # ---------------------------------------------------------------------------
@@ -212,7 +212,7 @@ echo "[GATE] worker poll-bound ot-recipe-stage-activate@1.0.0"
 # ---------------------------------------------------------------------------
 # Helpers
 aud() { psql_q "SELECT count(*) FROM command_audit WHERE node='$1' AND outcome='$2'"; }
-emit_count() { psql_q "SELECT count(*) FROM emitted_event WHERE run_id='$1' AND event_type='$2'"; }
+emit_count() { psql_q "SELECT count(*) FROM governance_event WHERE run_id='$1' AND event_type='$2'"; }
 # Only setpointFindings counts: setpointStatus.nodes lists every canonical node, drifted or not.
 drift_has_rpm() { curl -fsS "$DRIFT" | python -c 'import json, sys; sys.exit(0 if any(f.get("key") == "recipe.rpmSetpoint" for f in json.load(sys.stdin).get("setpointFindings") or []) else 1)'; }
 wait_drift()    { for i in $(seq 1 "${1:-20}"); do drift_has_rpm && return 0; sleep 2; done; return 1; }
@@ -245,10 +245,10 @@ echo "[GATE] ===== T1: happy — drift -> reconcile -> approve -> CONFIRMED emit
 # CONTROLLER (#4, VERIFIED): the reconcile saga runs interactive=false and its human gate sets node-state
 # "AWAITING_APPROVAL" (SagaWorkflowImpl.kt:75, B1), NOT "PARKED" ("PARKED" only for an interactive FAILED node, line 145).
 # GovernanceEventEmitter.parked() matches =="PARKED", so RECONCILING is NEVER emitted for this flow. T1 does
-# NOT assert RECONCILING (on the wire or the ledger). Loop proof = command_audit CONFIRMED + emitted_event
+# NOT assert RECONCILING (on the wire or the ledger). Loop proof = command_audit CONFIRMED + governance_event
 # CONFIRMED + drift cleared. If a RECONCILING event is wanted, the emitter (or the human-gate node-state
 # signal) must change — reporting per your #4 request.
-psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, emitted_event" >/dev/null
+psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, governance_event, event_counter" >/dev/null
 seed_canonical
 wait_no_drift 10 || { curl -fsS "$DRIFT"; fail "T1 field not clean at baseline"; }
 perturb "$RPM_NODE" 1200
@@ -263,13 +263,13 @@ curl -fsS -X POST "$API/api/runs/$RID1/approve" >/dev/null || fail "T1 approve f
 curl -fsS "$API/api/runs/$RID1?wait=true" | grep -q '"completed":true' || fail "T1 did not complete after approve"
 [ "$(aud opcua.write WRITTEN)"  -ge 1 ] || fail "T1 expected opcua.write WRITTEN>=1, got $(aud opcua.write WRITTEN)"
 [ "$(aud opcua.call CONFIRMED)" = "1" ] || fail "T1 expected opcua.call CONFIRMED=1, got $(aud opcua.call CONFIRMED)"
-wait_emit "$RID1" CONFIRMED 15 || fail "T1 hermod did not emit a CONFIRMED governance event (emitted_event)"
+wait_emit "$RID1" CONFIRMED 15 || fail "T1 hermod did not emit a CONFIRMED governance event (governance_event)"
 wait_no_drift 20 || { curl -fsS "$DRIFT"; fail "T1 twin drift not cleared after approve"; }
 echo "[GATE] T1 OK: audit CONFIRMED, CONFIRMED emitted, twin drift CLEARED (loop closed)"
 
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== T2: veto — reject -> opcua.write RESTORED + RECON_FAILED emitted + twin HOST annotates RECONCILING_FAILED ====="
-psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, emitted_event" >/dev/null
+psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, governance_event, event_counter" >/dev/null
 seed_canonical
 wait_no_drift 10 || { curl -fsS "$DRIFT"; fail "T2 field not clean at baseline"; }
 perturb "$RPM_NODE" 1200
@@ -282,7 +282,7 @@ curl -fsS -X POST "$API/api/runs/$RID2/reject" >/dev/null || fail "T2 reject fai
 curl -fsS "$API/api/runs/$RID2?wait=true" | grep -q '"completed":false' || fail "T2 rejected run should compensate"
 [ "$(aud opcua.write RESTORED)" -ge 1 ] || fail "T2 expected opcua.write RESTORED>=1, got $(aud opcua.write RESTORED)"
 [ "$(aud opcua.call CONFIRMED)" = "0" ] || fail "T2 activate must NOT have fired"
-wait_emit "$RID2" RECON_FAILED 15 || fail "T2 hermod did not emit a RECON_FAILED governance event (emitted_event)"
+wait_emit "$RID2" RECON_FAILED 15 || fail "T2 hermod did not emit a RECON_FAILED governance event (governance_event)"
 # Drift PERSISTS (compensation restored the field to 1200) -> the finding survives -> its annotation surfaces.
 wait_recon_state RECONCILING_FAILED 25 || { curl -fsS "$DRIFT"; fail "T2 twin HOST did not annotate the finding RECONCILING_FAILED (RECON_FAILED NDATA not received/applied?)"; }
 curl -fsS "$DRIFT" | grep -q "\"runId\":\"$RID2\"" || fail "T2 twin annotation missing provenance runId=$RID2"
@@ -308,7 +308,7 @@ echo "[GATE] T3 OK: NBIRTH-before-NDATA host rule holds; rebirth NCMD re-issued 
 
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== T4: fail-open — broker DOWN mid-run -> saga still terminal; broker UP -> emit resumes ====="
-psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, emitted_event" >/dev/null
+psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, governance_event, event_counter" >/dev/null
 seed_canonical
 echo "[GATE] T4 stopping the broker (emit must fail-open, saga unaffected)"
 docker compose -f "$BROKER_COMPOSE" stop >/dev/null 2>&1 || fail "T4 could not stop the broker"
@@ -328,7 +328,7 @@ sleep 8   # allow Paho auto-reconnect on the hermod edge AND the twin subscriber
 # CONTROLLER: T4-resume requires BOTH Paho clients (hermod PahoEdgeNodeTransport + twin HermodSubscribeConfig,
 # both isAutomaticReconnect=true, cleanSession=true) to re-subscribe after the broker restart. If the twin
 # subscriber does not re-consume post-restart, restart the twin here (or treat this sub-assertion as advisory).
-psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, emitted_event" >/dev/null
+psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, governance_event, event_counter" >/dev/null
 seed_canonical; perturb "$RPM_NODE" 1200; wait_drift 20 || fail "T4 resume: twin did not report drift"
 RID4B="emit-resume-$SFX"
 reconcile "$RID4B" "t4b" >/dev/null || fail "T4 resume reconcile failed"
@@ -343,30 +343,22 @@ echo "[GATE] T4 OK: fail-open under broker outage; emit + twin annotation resume
 echo "[GATE] ===== T5: idempotency (+ retry path) ====="
 # Idempotency: T4B's veto run has exactly one RECON_FAILED row even after extra reconcile passes (write-once).
 for i in $(seq 1 5); do curl -fsS "$API/api/runs/$RID4B" >/dev/null 2>&1 || true; sleep 1; done
-[ "$(emit_count "$RID4B" RECON_FAILED)" = "1" ] || fail "T5 expected exactly one RECON_FAILED emitted_event for $RID4B, got $(emit_count "$RID4B" RECON_FAILED)"
-DUP=$(psql_q "SELECT COALESCE(MAX(c),0) FROM (SELECT count(*) c FROM emitted_event WHERE run_id='$RID4B' GROUP BY event_type) t")
-[ "$DUP" = "1" ] || fail "T5 emitted_event has a duplicated (run,type) for $RID4B (max per type=$DUP, expected 1)"
-echo "[GATE] T5 idempotency OK: exactly one emitted_event per (run,type)"
+[ "$(emit_count "$RID4B" RECON_FAILED)" = "1" ] || fail "T5 expected exactly one RECON_FAILED governance_event for $RID4B, got $(emit_count "$RID4B" RECON_FAILED)"
+DUP=$(psql_q "SELECT COALESCE(MAX(c),0) FROM (SELECT count(*) c FROM governance_event WHERE run_id='$RID4B' AND terminal GROUP BY execution_instance_id) t")
+[ "$DUP" = "1" ] || fail "T5 governance_event has more than one terminal event for one execution instance of $RID4B (max=$DUP, expected 1)"
+echo "[GATE] T5 idempotency OK: exactly one terminal governance_event per execution instance"
 
-# Retry path: POST /api/runs/{id}/retry (RunController.kt) calls signalRetry THEN clearArchive (which also
-# deletes emitted_event, so a re-run re-emits). CONTROLLER (#5, VERIFIED): for a TERMINAL rejected Temporal
-# run, TemporalEnginePort.signalRetry signals a CLOSED workflow stub, which throws BEFORE clearArchive runs
-# — so a live retry-re-emit on a veto run is not cleanly exercisable via this saga (it is non-interactive, so
-# no PARKED node to retry). The clearArchive->emitted_event-clear behavior is unit-covered by RunStoreTest.
-# The call below is therefore BEST-EFFORT and NON-FATAL: if the retry endpoint accepts it and clears the
-# ledger, we assert that; otherwise we log and continue (idempotency above is the hard T5 assertion).
+# Retry path: POST /api/runs/{id}/retry (RunController.kt) calls signalRetry THEN clearArchive. Governance events
+# belong to an execution instance and are history (R01): clearArchive keeps them, and a full re-run is a new instance
+# that stores its own events. CONTROLLER (#5, VERIFIED): for a TERMINAL rejected Temporal run,
+# TemporalEnginePort.signalRetry signals a CLOSED workflow stub, which throws BEFORE clearArchive runs — so a live
+# retry on a veto run is not cleanly exercisable via this saga (it is non-interactive, so no PARKED node to retry).
+# The call below is therefore BEST-EFFORT: whatever it returns, the earlier RECON_FAILED must stay.
 RC=$(curl -s -o "$WORK/t5_retry.json" -w '%{http_code}' -X POST "$API/api/runs/$RID4B/retry" -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' -d '{}')
-if [ "$RC" = "200" ]; then
-  sleep 3
-  AFTER=$(emit_count "$RID4B" RECON_FAILED)
-  if [ "$AFTER" = "0" ]; then
-    echo "[GATE] T5 retry OK: POST /runs/$RID4B/retry cleared emitted_event (a re-run would re-emit)"
-  else
-    echo "[GATE] T5 retry: endpoint returned 200 but emitted_event not cleared (AFTER=$AFTER) — see the CONTROLLER note"
-  fi
-else
-  echo "[GATE] T5 retry: POST /runs/$RID4B/retry returned $RC (expected for a terminal Temporal run; clearArchive path is unit-covered) — see the CONTROLLER note"
-fi
+sleep 3
+AFTER=$(emit_count "$RID4B" RECON_FAILED)
+[ "$AFTER" -ge 1 ] || fail "T5 retry (HTTP $RC) removed the earlier RECON_FAILED governance_event of $RID4B (history must stay)"
+echo "[GATE] T5 retry: POST /runs/$RID4B/retry returned $RC; the earlier RECON_FAILED event is kept ($AFTER row(s))"
 echo "[GATE] T5 OK: exactly-once ledger verified (retry path exercised best-effort per the CONTROLLER note)"
 
 echo ""

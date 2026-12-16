@@ -3,7 +3,7 @@ package yggdrasil.hermod.authoring
 import yggdrasil.hermod.authoring.emit.FakeEdgeNodeTransport
 import yggdrasil.hermod.authoring.emit.GovernanceEventEmitter
 import yggdrasil.hermod.authoring.emit.SparkplugEdgeSession
-import yggdrasil.hermod.registry.EmittedEventStore
+import yggdrasil.hermod.registry.GovernanceEventLedger
 import yggdrasil.hermod.registry.RunStore
 import yggdrasil.hermod.runtime.CompensationEvent
 import yggdrasil.hermod.runtime.EnginePort
@@ -49,7 +49,8 @@ class RunReconcilerTest {
     /** Records which runIds observe() saw, without touching a broker/DB. */
     private class RecordingEmitter : GovernanceEventEmitter(
         SparkplugEdgeSession(FakeEdgeNodeTransport(), "Hermod", "Governance", { emptyList() }),
-        object : EmittedEventStore({ error("no db") }) {},
+        object : GovernanceEventLedger({ error("no db") }) {},
+        { GovernanceEventLedger.Slot("inst", null, it.runId, null) },
         { emptyList() },
     ) {
         val observed = mutableListOf<String>()

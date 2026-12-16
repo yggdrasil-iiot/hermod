@@ -4,6 +4,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -13,7 +14,7 @@ class RunStoreTest {
     @BeforeTest fun setup() {
         RegistryDbSupport.reset()  // ensures schema (whole registry-schema.sql incl. run_index) + truncates block_index
         RegistryDbSupport.connection().use {
-            it.createStatement().execute("TRUNCATE run_index, run_node_state, run_comp_event, emitted_event")
+            it.createStatement().execute("TRUNCATE run_index, run_node_state, run_comp_event")
         }
         store = RunStore(RegistryDbSupport::connection)
     }
@@ -153,15 +154,16 @@ class RunStoreTest {
         assertEquals("COMPLETED", store.get("r1")!!.finalStatus)
     }
 
-    @Test fun `clearArchive also clears emitted_event so a retried run can re-emit`() {
-        val emitted = EmittedEventStore(RegistryDbSupport::connection)
+    @Test fun `clearArchive keeps the run's governance events (they belong to the earlier execution instance)`() {
+        RegistryDbSupport.connection().use { it.createStatement().execute("TRUNCATE governance_event, event_counter") }
+        val events = GovernanceEventLedger(RegistryDbSupport::connection)
         store.record("r1", "a", "1.0.0", "{}")
         store.markTerminal("r1", "COMPLETED", "NONE")
-        assertTrue(emitted.tryClaim("r1", "CONFIRMED", 1000L))
-        assertFalse(emitted.tryClaim("r1", "CONFIRMED", 2000L))   // already claimed
+        val slot = GovernanceEventLedger.Slot("inst-a", null, "r1", null)
+        assertNotNull(events.append(slot, "CONFIRMED", 1000L) { _, _ -> "{}" })
 
         store.clearArchive("r1")
 
-        assertTrue(emitted.tryClaim("r1", "CONFIRMED", 3000L))    // re-claimable after clearArchive
+        assertEquals(listOf("CONFIRMED"), events.forInstance("inst-a").map { it.eventType })
     }
 }
