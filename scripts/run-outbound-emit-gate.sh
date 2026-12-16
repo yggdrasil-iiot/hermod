@@ -87,6 +87,12 @@ printf '{"version":1,"streams":[{"streamId":"line-1","group":"%s","edge":"%s","e
 } > "$RECOVERY_DIR/tokens.jsonl"
 export HERMOD_STREAM_REGISTRY="$(native_path "$(pwd)/$RECOVERY_DIR/streams.json")"
 export HERMOD_RECOVERY_TOKENS="$(native_path "$(pwd)/$RECOVERY_DIR/tokens.jsonl")"
+# The twin follows the same stream and recovers missed events through the API with the gate's token (T3). Its state
+# file is new for every invocation, because step 0 empties the ledger it holds a cursor into.
+printf %s "$RECOVERY_TOKEN" > "$RECOVERY_DIR/twin.token"
+rm -f "$RECOVERY_DIR"/twin-state-*.db*
+TWIN_STATE="$(native_path "$(pwd)/$RECOVERY_DIR/twin-state-$(date +%s).db")"
+TWIN_TOKEN_FILE="$(native_path "$(pwd)/$RECOVERY_DIR/twin.token")"
 # Canonical DESIRED values for POST /reconciliations. Without one, or without the sibling manifest.json
 # whose contentSha256 the API re-computes, it fails closed 409 canonical-unresolvable (since a01e5f9), so
 # no run could start. Unless the caller points at a published canonical, stage the bundled
@@ -190,7 +196,7 @@ PROBE_PID=$!
 echo "[GATE] step 5: start twin control (drift + hermod governance subscribe enabled)"
 : > "$TWIN_LOG"
 ( cd "$TWIN_DIR" && mvn -q -f control/pom.xml spring-boot:run \
-    -Dspring-boot.run.jvmArguments="-Dpbs.drift.recipe.enabled=true -Dpbs.drift.recipe.canonical-path='$CANON' -Dpbs.drift.recipe.opcua.endpoint=opc.tcp://localhost:48400 -Dhermod.subscribe.enabled=true -Dhermod.subscribe.mqtt-url=$MQTT_TCP -Dhermod.subscribe.group=$HERMOD_EMIT_GROUP -Dhermod.subscribe.edge=$HERMOD_EMIT_EDGE" \
+    -Dspring-boot.run.jvmArguments="-Dpbs.drift.recipe.enabled=true -Dpbs.drift.recipe.canonical-path='$CANON' -Dpbs.drift.recipe.opcua.endpoint=opc.tcp://localhost:48400 -Dhermod.subscribe.enabled=true -Dhermod.subscribe.mqtt-url=$MQTT_TCP -Dhermod.subscribe.group=$HERMOD_EMIT_GROUP -Dhermod.subscribe.edge=$HERMOD_EMIT_EDGE -Dhermod.subscribe.stream=line-1 -Dhermod.subscribe.equipment-ref=gate-line-1 -Dhermod.subscribe.state-file='$TWIN_STATE' -Dhermod.subscribe.recovery.url=$API -Dhermod.subscribe.recovery.token-file='$TWIN_TOKEN_FILE' -Dhermod.subscribe.recovery.interval-ms=5000" \
   ) >"$TWIN_LOG" 2>&1 &
 wait_http_ok "$DRIFT" 120 || { tail -40 "$TWIN_LOG" 2>/dev/null || true; fail "twin /api/drift not up"; }
 echo "[GATE] twin up on 8081 (drift + hermod subscribe)"
@@ -259,7 +265,7 @@ echo "[GATE] ===== T1: happy — drift -> reconcile -> approve -> CONFIRMED emit
 # NOT assert RECONCILING (on the wire or the ledger). Loop proof = command_audit CONFIRMED + governance_event
 # CONFIRMED + drift cleared. If a RECONCILING event is wanted, the emitter (or the human-gate node-state
 # signal) must change — reporting per your #4 request.
-psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, governance_event, event_counter, event_pending" >/dev/null
+psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows" >/dev/null
 seed_canonical
 wait_no_drift 10 || { curl -fsS "$DRIFT"; fail "T1 field not clean at baseline"; }
 perturb "$RPM_NODE" 1200
@@ -280,7 +286,7 @@ echo "[GATE] T1 OK: audit CONFIRMED, CONFIRMED emitted, twin drift CLEARED (loop
 
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== T2: veto — reject -> opcua.write RESTORED + RECON_FAILED emitted + twin HOST annotates RECONCILING_FAILED ====="
-psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, governance_event, event_counter, event_pending" >/dev/null
+psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows" >/dev/null
 seed_canonical
 wait_no_drift 10 || { curl -fsS "$DRIFT"; fail "T2 field not clean at baseline"; }
 perturb "$RPM_NODE" 1200
@@ -319,7 +325,7 @@ echo "[GATE] T3 OK: NBIRTH-before-NDATA host rule holds; rebirth NCMD re-issued 
 
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== T4: fail-open — broker DOWN mid-run -> saga still terminal; broker UP -> emit resumes ====="
-psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, governance_event, event_counter, event_pending" >/dev/null
+psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows" >/dev/null
 seed_canonical
 echo "[GATE] T4 stopping the broker (emit must fail-open, saga unaffected)"
 docker compose -f "$BROKER_COMPOSE" stop >/dev/null 2>&1 || fail "T4 could not stop the broker"
@@ -339,7 +345,7 @@ sleep 8   # allow Paho auto-reconnect on the hermod edge AND the twin subscriber
 # CONTROLLER: T4-resume requires BOTH Paho clients (hermod PahoEdgeNodeTransport + twin HermodSubscribeConfig,
 # both isAutomaticReconnect=true, cleanSession=true) to re-subscribe after the broker restart. If the twin
 # subscriber does not re-consume post-restart, restart the twin here (or treat this sub-assertion as advisory).
-psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, governance_event, event_counter, event_pending" >/dev/null
+psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows" >/dev/null
 seed_canonical; perturb "$RPM_NODE" 1200; wait_drift 20 || fail "T4 resume: twin did not report drift"
 RID4B="emit-resume-$SFX"
 reconcile "$RID4B" "t4b" >/dev/null || fail "T4 resume reconcile failed"
@@ -403,8 +409,20 @@ printf %s "$PAGE" | grep -q "\"nextPosition\":$DB_MAX," || fail "H3 nextPosition
 SNAP=$(curl -fsS -H "Authorization: Bearer $RECOVERY_TOKEN" "$API/api/governance/snapshot?stream=line-1") \
   || fail "H3 GET /api/governance/snapshot failed"
 printf %s "$SNAP" | grep -q "\"position\":$DB_MAX" || fail "H3 snapshot position is not $DB_MAX: $SNAP"
-! grep -q -e "$RECOVERY_TOKEN" -e "$OTHER_TOKEN" "$API_LOG" "$WORKER_LOG" || fail "H3 a bearer token appears in a log"
+! grep -q -e "$RECOVERY_TOKEN" -e "$OTHER_TOKEN" "$API_LOG" "$WORKER_LOG" "$TWIN_LOG" || fail "H3 a bearer token appears in a log"
 echo "[GATE] H3 OK: 401/403/400 enforced; $API_N events of line-1 served (positions 1..$DB_MAX, nextPosition $DB_MAX); snapshot at $DB_MAX; no token in the logs"
+
+# A twin that follows line-1 (T3) has every event up to the ledger's last position, with no recovery left. A twin that
+# predates T3 reports no governanceRecovery; that is noted, not failed, so the gate runs with either.
+twin_recovery() { curl -fsS "$DRIFT" | python -c 'import json, sys; r = json.load(sys.stdin).get("governanceRecovery"); print("none" if r is None else "%s %s %s %s" % (r.get("streamId"), r.get("recovering"), r.get("cursor"), r.get("lastError")))'; }
+TR=""
+for i in $(seq 1 15); do TR="$(twin_recovery)"; [ "$TR" = "none" ] || [ "$TR" = "line-1 False $DB_MAX None" ] && break; sleep 2; done
+if [ "$TR" = "none" ]; then
+  echo "[GATE] H3 twin: no governanceRecovery in /api/drift (twin without T3); recovery cursor not checked"
+else
+  [ "$TR" = "line-1 False $DB_MAX None" ] || fail "H3 twin recovery is not complete at position $DB_MAX (streamId recovering cursor lastError: $TR)"
+  echo "[GATE] H3 twin OK: the twin follows line-1, recovery complete, cursor $DB_MAX = the ledger's last position"
+fi
 
 echo ""
 echo "[GATE] PASS run-outbound-emit-gate.sh"
