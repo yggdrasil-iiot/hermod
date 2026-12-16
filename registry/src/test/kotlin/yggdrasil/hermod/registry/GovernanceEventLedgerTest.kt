@@ -129,4 +129,26 @@ class GovernanceEventLedgerTest {
             assertNotEquals(null, ledger.after("line-1", 0, 10).singleOrNull())
         } finally { pool.shutdownNow() }
     }
+
+    // ---- H3-02: snapshot and next page ----
+
+    @Test fun `the snapshot is the latest committed position with its terminal events, and an event committed meanwhile lands after it`() {
+        ledger.append(slot("a"), "RECONCILING", 1L, ::body)
+        ledger.append(slot("a"), "CONFIRMED", 2L, ::body)
+        ledger.append(slot("b"), "RECON_FAILED", 3L, ::body)
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        val pool = Executors.newSingleThreadExecutor()
+        val slow = pool.submit<GovernanceEventLedger.Stored?> {
+            ledger.append(slot("c"), "CONFIRMED", 4L) { id, pos -> entered.countDown(); release.await(10, TimeUnit.SECONDS); body(id, pos) }
+        }
+        assertTrue(entered.await(10, TimeUnit.SECONDS))           // c holds position 4, not committed yet
+        val snap = ledger.terminalSnapshot("line-1")
+        release.countDown()
+        val c = assertNotNull(slow.get(10, TimeUnit.SECONDS)); pool.shutdown()
+        assertEquals(3L, snap.position)
+        assertEquals(listOf(2L, 3L), snap.terminals.map { it.position })   // RECONCILING is not part of it
+        assertTrue(c.position > snap.position)
+        assertEquals(listOf(c.eventId), ledger.after("line-1", snap.position, 10).map { it.eventId })
+        assertEquals(0L, ledger.terminalSnapshot("line-2").position)
+    }
 }

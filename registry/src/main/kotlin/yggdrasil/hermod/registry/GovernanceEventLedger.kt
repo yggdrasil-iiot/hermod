@@ -40,6 +40,9 @@ open class GovernanceEventLedger(private val connect: () -> Connection) {
         val lastError: String? = null,
     )
 
+    /** The terminal events of a scope up to [position], read in one snapshot with [position] itself (H3 snapshot). */
+    data class Snapshot(val position: Long, val terminals: List<Stored>)
+
     /** Executions whose terminal event is still to be created, and stored events still to be sent. */
     data class Backlog(val creation: Int, val publish: Int)
 
@@ -129,6 +132,28 @@ open class GovernanceEventLedger(private val connect: () -> Connection) {
             ps.setString(1, scope); ps.setLong(2, position); ps.setInt(3, limit)
             ps.executeQuery().use { rs -> buildList { while (rs.next()) add(storedOf(rs)) } }
         }
+    }
+
+    /**
+     * The highest committed position of [scope] and every terminal event at or below it, read in one repeatable-read
+     * transaction: an event committed while this runs is either in the result or above [Snapshot.position], so a reader
+     * that continues with [after] from that position misses nothing.
+     */
+    open fun terminalSnapshot(scope: String): Snapshot = connect().use { c ->
+        val isolation = c.transactionIsolation
+        c.autoCommit = false
+        c.transactionIsolation = Connection.TRANSACTION_REPEATABLE_READ
+        try {
+            val position = c.prepareStatement("SELECT coalesce(max(position), 0) FROM governance_event WHERE scope=?")
+                .use { ps -> ps.setString(1, scope); ps.executeQuery().use { rs -> rs.next(); rs.getLong(1) } }
+            val rows = c.prepareStatement("$SELECT e WHERE e.scope=? AND e.terminal AND e.position <= ? ORDER BY e.position")
+                .use { ps ->
+                    ps.setString(1, scope); ps.setLong(2, position)
+                    ps.executeQuery().use { rs -> buildList { while (rs.next()) add(storedOf(rs)) } }
+                }
+            c.commit()
+            Snapshot(position, rows)
+        } catch (e: Exception) { c.rollback(); throw e } finally { c.autoCommit = true; c.transactionIsolation = isolation }
     }
 
     /** The events of one execution instance, in position order. */
