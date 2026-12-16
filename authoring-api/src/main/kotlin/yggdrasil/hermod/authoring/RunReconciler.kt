@@ -48,7 +48,10 @@ class RunReconciler(
             val timeline = timelineResult ?: emptyList()
             val compOutcome = RunStatus.summarizeCompOutcome(timeline)
             if (row.finalStatus == null) {
-                runStore.markTerminal(runId, status, compOutcome)  // write-once (RAW)
+                // write-once (RAW); with emit on, the execution's event-creation pending row goes in the same tx (H2 item 7)
+                val pending = emitter?.let { runCatchingQuiet { it.pendingFor(row, status) } }
+                if (pending == null) runStore.markTerminal(runId, status, compOutcome)
+                else runStore.markTerminal(runId, status, compOutcome, pending)
                 executions?.endForRun(runId)                        // frees the stream for the next execution (D3)
             }
             else if (timelineResult != null) runStore.refreshCompOutcome(runId, compOutcome) // refresh on a real read only
@@ -65,6 +68,12 @@ class RunReconciler(
         if (System.getenv("HERMOD_RECONCILER_DISABLED") == "1") return
         emitter?.flushPending()   // resend governance events claimed while the broker was unreachable
         for (row in runStore.archivedOrInFlight(graceMs)) reconcile(row.runId)
+        // Executions seen terminal whose terminal event is not stored yet, frozen or not (H2 item 7), then send them.
+        emitter?.let {
+            it.drainCreationPending({ engine -> router.port(engine) })
+            it.flushPending()
+            it.logBacklog()
+        }
     }
 
     private fun <T> runCatchingQuiet(block: () -> T): T? = try { block() } catch (e: Exception) { null }

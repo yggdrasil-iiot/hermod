@@ -81,11 +81,40 @@ open class RunStore(private val connect: () -> Connection) {
 
     /** Write-once: set the terminal record only if not already archived. */
     open fun markTerminal(runId: String, finalStatus: String, compOutcome: String): Unit = connect().use { c ->
+        setTerminal(c, runId, finalStatus, compOutcome)
+    }
+
+    /**
+     * [markTerminal], and in the same transaction the event-creation pending row of the execution (H2 item 7), unless
+     * its terminal event is already stored. Only the call that sets final_status writes the row.
+     */
+    open fun markTerminal(runId: String, finalStatus: String, compOutcome: String, pending: GovernanceEventLedger.Pending): Unit =
+        connect().use { c ->
+            c.autoCommit = false
+            try {
+                if (setTerminal(c, runId, finalStatus, compOutcome) == 1) {
+                    c.prepareStatement(
+                        "INSERT INTO event_pending(execution_instance_id, stream_id, run_id, run_generation, final_status, engine, workflow) " +
+                            "SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM governance_event " +
+                            "WHERE execution_instance_id = ? AND terminal) ON CONFLICT (execution_instance_id) DO NOTHING"
+                    ).use { ps ->
+                        val s = pending.slot
+                        ps.setString(1, s.executionInstanceId); ps.setString(2, s.streamId); ps.setString(3, s.runId)
+                        if (s.runGeneration == null) ps.setNull(4, java.sql.Types.BIGINT) else ps.setLong(4, s.runGeneration)
+                        ps.setString(5, pending.finalStatus); ps.setString(6, pending.engine); ps.setString(7, pending.workflow)
+                        ps.setString(8, s.executionInstanceId)
+                        ps.executeUpdate()
+                    }
+                }
+                c.commit()
+            } catch (e: Exception) { c.rollback(); throw e } finally { c.autoCommit = true }
+        }
+
+    private fun setTerminal(c: Connection, runId: String, finalStatus: String, compOutcome: String): Int =
         c.prepareStatement(
             "UPDATE run_index SET final_status=?, completed_at=now(), comp_outcome=? " +
             "WHERE run_id=? AND final_status IS NULL"
         ).use { ps -> ps.setString(1, finalStatus); ps.setString(2, compOutcome); ps.setString(3, runId); ps.executeUpdate() }
-    }
 
     /**
      * Un-archive a run so it is tracked live again: clear the terminal record + drop the node/comp snapshots,
@@ -162,7 +191,7 @@ open class RunStore(private val connect: () -> Connection) {
     }
 
     /** Rows the reconciler should sweep: not yet archived, OR archived but still within the grace window. */
-    fun archivedOrInFlight(graceMs: Long, limit: Int = 500): List<Row> = connect().use { c ->
+    open fun archivedOrInFlight(graceMs: Long, limit: Int = 500): List<Row> = connect().use { c ->
         c.prepareStatement(
             "SELECT run_id,workflow_name,workflow_version,params_json,started_at,engine," +
             "final_status,completed_at,comp_outcome,execution_instance_id FROM run_index " +

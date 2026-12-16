@@ -17,6 +17,11 @@ import java.util.UUID
  * A stored event is committed whether or not it was sent. [markPublished] records the hand-off to a connected MQTT
  * client, and [unpublished] lists what the sweep still has to send. Rows of the older `emitted_event` table are kept
  * as history and are never sent again (D9).
+ *
+ * An execution seen terminal gets an `event_pending` row in the transaction that sets its final status
+ * ([RunStore.markTerminal]); storing its terminal event deletes that row in the event's own transaction (H2 item 7).
+ * [creationPending] lists the executions whose terminal event is still to be decided; [unpublished] the stored events
+ * still to be sent. [backlog] counts the two apart.
  */
 open class GovernanceEventLedger(private val connect: () -> Connection) {
 
@@ -24,6 +29,19 @@ open class GovernanceEventLedger(private val connect: () -> Connection) {
     data class Slot(val executionInstanceId: String, val streamId: String?, val runId: String, val runGeneration: Long?) {
         val scope: String get() = streamId ?: NO_STREAM
     }
+
+    /** An execution seen terminal whose terminal event is not stored yet. */
+    data class Pending(
+        val slot: Slot,
+        val finalStatus: String,
+        val engine: String,
+        val workflow: String,
+        val attempts: Int = 0,
+        val lastError: String? = null,
+    )
+
+    /** Executions whose terminal event is still to be created, and stored events still to be sent. */
+    data class Backlog(val creation: Int, val publish: Int)
 
     data class Stored(
         val eventId: String,
@@ -55,7 +73,12 @@ open class GovernanceEventLedger(private val connect: () -> Connection) {
                 val position = c.prepareStatement(
                     "UPDATE event_counter SET last_position = last_position + 1 WHERE scope=? RETURNING last_position"
                 ).use { ps -> ps.setString(1, slot.scope); ps.executeQuery().use { rs -> rs.next(); rs.getLong(1) } }
-                if (exists(c, slot.executionInstanceId, terminal)) { c.rollback(); return@use null }
+                if (exists(c, slot.executionInstanceId, terminal)) {
+                    c.rollback()
+                    // decided earlier: nothing left to create (the counter update above is rolled back first)
+                    if (terminal) { clearPending(c, slot.executionInstanceId); c.commit() }
+                    return@use null
+                }
                 val eventId = UUID.randomUUID().toString()
                 val sequence = if (terminal) 2 else 1
                 val body = render(eventId, position)
@@ -71,6 +94,7 @@ open class GovernanceEventLedger(private val connect: () -> Connection) {
                     ps.setLong(10, occurredAt); ps.setInt(11, SCHEMA_VERSION); ps.setString(12, body)
                     ps.executeUpdate()
                 }
+                if (terminal) clearPending(c, slot.executionInstanceId)       // stored and released in one commit
                 c.commit()
                 Stored(eventId, slot.scope, position, slot.executionInstanceId, slot.runId, slot.runGeneration,
                     eventType, sequence, occurredAt, body, null)
@@ -113,6 +137,48 @@ open class GovernanceEventLedger(private val connect: () -> Connection) {
             ps.setString(1, executionInstanceId)
             ps.executeQuery().use { rs -> buildList { while (rs.next()) add(storedOf(rs)) } }
         }
+    }
+
+    /** Executions whose terminal event is still to be created, oldest first. */
+    open fun creationPending(limit: Int): List<Pending> = connect().use { c ->
+        c.prepareStatement(
+            "SELECT execution_instance_id, stream_id, run_id, run_generation, final_status, engine, workflow, attempts, " +
+                "last_error FROM event_pending ORDER BY created_at, execution_instance_id LIMIT ?"
+        ).use { ps ->
+            ps.setInt(1, limit)
+            ps.executeQuery().use { rs ->
+                buildList {
+                    while (rs.next()) add(Pending(
+                        Slot(rs.getString(1), rs.getString(2), rs.getString(3), rs.getLong(4).takeUnless { rs.wasNull() }),
+                        rs.getString(5), rs.getString(6), rs.getString(7), rs.getInt(8), rs.getString(9),
+                    ))
+                }
+            }
+        }
+    }
+
+    /** Records a failed attempt to create the terminal event of [executionInstanceId]; the row stays pending. */
+    open fun creationFailed(executionInstanceId: String, error: String): Unit = connect().use { c ->
+        c.prepareStatement("UPDATE event_pending SET attempts = attempts + 1, last_error = ? WHERE execution_instance_id = ?")
+            .use { ps -> ps.setString(1, error.take(500)); ps.setString(2, executionInstanceId); ps.executeUpdate() }
+    }
+
+    /** Releases the pending row of an execution whose terminal event is already stored. */
+    open fun releasePending(executionInstanceId: String): Unit = connect().use { c -> clearPending(c, executionInstanceId) }
+
+    open fun backlog(): Backlog = connect().use { c ->
+        c.createStatement().use { st ->
+            st.executeQuery(
+                "SELECT (SELECT count(*) FROM event_pending), (SELECT count(*) FROM governance_event e WHERE e.published_at IS NULL " +
+                    "AND NOT (e.terminal = false AND EXISTS (SELECT 1 FROM governance_event t " +
+                    "WHERE t.execution_instance_id = e.execution_instance_id AND t.terminal)))"
+            ).use { rs -> rs.next(); Backlog(rs.getInt(1), rs.getInt(2)) }
+        }
+    }
+
+    private fun clearPending(c: Connection, executionInstanceId: String) {
+        c.prepareStatement("DELETE FROM event_pending WHERE execution_instance_id = ?")
+            .use { it.setString(1, executionInstanceId); it.executeUpdate() }
     }
 
     private fun exists(c: Connection, executionInstanceId: String, terminal: Boolean): Boolean =

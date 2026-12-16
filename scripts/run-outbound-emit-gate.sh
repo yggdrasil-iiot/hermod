@@ -136,7 +136,7 @@ echo "[GATE] step 0: schemas (registry incl. governance_event + app command_audi
 docker compose exec -T postgres psql -U hermod -d hermod < registry/src/main/resources/registry-schema.sql >/dev/null
 docker compose exec -T postgres psql -U hermod -d hermod < app/src/main/resources/schema.sql >/dev/null
 psql_q "DROP TABLE IF EXISTS fault_inject; CREATE TABLE fault_inject (block_id text NOT NULL, phase text NOT NULL DEFAULT 'forward', PRIMARY KEY (block_id, phase))" >/dev/null
-psql_q "TRUNCATE target_rows, source_rows, workflow_def, run_index, fault_inject, command_audit, governance_event, event_counter" >/dev/null
+psql_q "TRUNCATE target_rows, source_rows, workflow_def, run_index, fault_inject, command_audit, governance_event, event_counter, event_pending" >/dev/null
 echo "[GATE] schemas ensured; state reset (postgres+temporal reused from the main compose — not restarted)"
 
 # ---------------------------------------------------------------------------
@@ -248,7 +248,7 @@ echo "[GATE] ===== T1: happy — drift -> reconcile -> approve -> CONFIRMED emit
 # NOT assert RECONCILING (on the wire or the ledger). Loop proof = command_audit CONFIRMED + governance_event
 # CONFIRMED + drift cleared. If a RECONCILING event is wanted, the emitter (or the human-gate node-state
 # signal) must change — reporting per your #4 request.
-psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, governance_event, event_counter" >/dev/null
+psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, governance_event, event_counter, event_pending" >/dev/null
 seed_canonical
 wait_no_drift 10 || { curl -fsS "$DRIFT"; fail "T1 field not clean at baseline"; }
 perturb "$RPM_NODE" 1200
@@ -269,7 +269,7 @@ echo "[GATE] T1 OK: audit CONFIRMED, CONFIRMED emitted, twin drift CLEARED (loop
 
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== T2: veto — reject -> opcua.write RESTORED + RECON_FAILED emitted + twin HOST annotates RECONCILING_FAILED ====="
-psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, governance_event, event_counter" >/dev/null
+psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, governance_event, event_counter, event_pending" >/dev/null
 seed_canonical
 wait_no_drift 10 || { curl -fsS "$DRIFT"; fail "T2 field not clean at baseline"; }
 perturb "$RPM_NODE" 1200
@@ -308,7 +308,7 @@ echo "[GATE] T3 OK: NBIRTH-before-NDATA host rule holds; rebirth NCMD re-issued 
 
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== T4: fail-open — broker DOWN mid-run -> saga still terminal; broker UP -> emit resumes ====="
-psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, governance_event, event_counter" >/dev/null
+psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, governance_event, event_counter, event_pending" >/dev/null
 seed_canonical
 echo "[GATE] T4 stopping the broker (emit must fail-open, saga unaffected)"
 docker compose -f "$BROKER_COMPOSE" stop >/dev/null 2>&1 || fail "T4 could not stop the broker"
@@ -328,7 +328,7 @@ sleep 8   # allow Paho auto-reconnect on the hermod edge AND the twin subscriber
 # CONTROLLER: T4-resume requires BOTH Paho clients (hermod PahoEdgeNodeTransport + twin HermodSubscribeConfig,
 # both isAutomaticReconnect=true, cleanSession=true) to re-subscribe after the broker restart. If the twin
 # subscriber does not re-consume post-restart, restart the twin here (or treat this sub-assertion as advisory).
-psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, governance_event, event_counter" >/dev/null
+psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows, governance_event, event_counter, event_pending" >/dev/null
 seed_canonical; perturb "$RPM_NODE" 1200; wait_drift 20 || fail "T4 resume: twin did not report drift"
 RID4B="emit-resume-$SFX"
 reconcile "$RID4B" "t4b" >/dev/null || fail "T4 resume reconcile failed"
@@ -360,6 +360,17 @@ AFTER=$(emit_count "$RID4B" RECON_FAILED)
 [ "$AFTER" -ge 1 ] || fail "T5 retry (HTTP $RC) removed the earlier RECON_FAILED governance_event of $RID4B (history must stay)"
 echo "[GATE] T5 retry: POST /runs/$RID4B/retry returned $RC; the earlier RECON_FAILED event is kept ($AFTER row(s))"
 echo "[GATE] T5 OK: exactly-once ledger verified (retry path exercised best-effort per the CONTROLLER note)"
+# H2 item 7: once the sweeps settle, no execution seen terminal is left without its terminal event (creation
+# pending) and no stored terminal event is left unsent (publish pending).
+for _ in $(seq 1 30); do
+  PEND=$(psql_q "SELECT count(*) FROM event_pending")
+  UNSENT=$(psql_q "SELECT count(*) FROM governance_event WHERE terminal AND published_at IS NULL")
+  [ "$PEND" = "0" ] && [ "$UNSENT" = "0" ] && break
+  sleep 1
+done
+[ "$PEND" = "0" ] || fail "T5 $PEND execution(s) still pending terminal event creation: $(psql_q "SELECT string_agg(run_id || ':' || coalesce(last_error, '-'), ',') FROM event_pending")"
+[ "$UNSENT" = "0" ] || fail "T5 $UNSENT stored terminal event(s) never sent"
+echo "[GATE] T5 backlog OK: 0 pending creation, 0 pending publish"
 
 echo ""
 echo "[GATE] PASS run-outbound-emit-gate.sh"

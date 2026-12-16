@@ -22,6 +22,11 @@ import com.fasterxml.jackson.module.kotlin.readValue
  * published; an event stored while the broker was unreachable is sent by [flushPending], which the reconciler sweep
  * calls, with its original eventId and timestamp. Delivery stays QoS 0 (Sparkplug B NDATA): a message the broker or
  * the network drops after the hand-off is not retried.
+ *
+ * Creation (H2 item 7): a run seen terminal leaves an `event_pending` row ([pendingFor], written with its final status).
+ * [drainCreationPending], which the sweep also calls, decides and stores the terminal event of every pending execution
+ * from the status and execution pinned in the row, frozen run or not. A failed compensation query keeps the row
+ * pending; NONE is decided only from a timeline that was read and is empty.
  */
 open class GovernanceEventEmitter(
     private val session: SparkplugEdgeSession,
@@ -66,6 +71,37 @@ open class GovernanceEventEmitter(
         } catch (e: Exception) { log.warn("emit flush skipped: {}", e.toString()) }
     }
 
+    /** The pending row for [row] seen terminal with [status]: the execution it pins and what the event needs. */
+    open fun pendingFor(row: RunStore.Row, status: String): GovernanceEventLedger.Pending =
+        GovernanceEventLedger.Pending(slotOf(row), status, row.engine, wf(row))
+
+    /**
+     * Stores and sends the terminal event of every execution still pending creation, up to [limit]. [portOf] resolves
+     * the engine named in the row. A failure keeps the row pending and is recorded on it. Fail-open.
+     */
+    open fun drainCreationPending(portOf: (String) -> EnginePort, limit: Int = 100) {
+        try {
+            for (p in events.creationPending(limit)) {
+                val id = p.slot.executionInstanceId
+                try {
+                    if (events.has(id, terminal = true)) { events.releasePending(id); continue }
+                    decideTerminal(p.slot, p.slot.runId, p.workflow, p.engine, p.finalStatus, portOf(p.engine))
+                } catch (e: Exception) {
+                    log.warn("emit pending {} ({}) not created yet: {}", id, p.slot.runId, e.toString())
+                    try { events.creationFailed(id, e.toString()) } catch (_: Exception) {}
+                }
+            }
+        } catch (e: Exception) { log.warn("emit pending drain skipped: {}", e.toString()) }
+    }
+
+    /** Logs the creation and publish backlogs when either is not empty. Fail-open. */
+    open fun logBacklog() {
+        try {
+            val b = events.backlog()
+            if (b.creation > 0 || b.publish > 0) log.info("emit backlog: {} pending creation, {} pending publish", b.creation, b.publish)
+        } catch (e: Exception) { log.warn("emit backlog unavailable: {}", e.toString()) }
+    }
+
     /** Called from RunReconciler.reconcile after the engine port is resolved. Fail-open. */
     open fun observe(runId: String, row: RunStore.Row, port: EnginePort) {
         try {
@@ -104,7 +140,14 @@ open class GovernanceEventEmitter(
 
     private fun emitTerminal(runId: String, row: RunStore.Row, slot: GovernanceEventLedger.Slot, status: String, port: EnginePort) {
         if (events.has(slot.executionInstanceId, terminal = true)) return   // decided earlier; a pending send is the sweep's job
-        val comp = RunStatus.summarizeCompOutcome(port.queryCompensationTimeline(runId))
+        decideTerminal(slot, runId, wf(row), row.engine, status, port)
+    }
+
+    // The terminal event of the execution [slot] pins, from [status] and that execution's own compensation timeline.
+    // A timeline query that throws stores nothing (the pending row stays); an empty timeline that was read is NONE.
+    private fun decideTerminal(slot: GovernanceEventLedger.Slot, runId: String, workflow: String, engine: String,
+                               status: String, port: EnginePort) {
+        val comp = RunStatus.summarizeCompOutcome(port.queryCompensationTimeline(runId, slot.executionInstanceId))
         val type = if (status.contains("COMPLETED") && comp == "NONE") "CONFIRMED" else "RECON_FAILED"
         // Per-node enrichment: summarize(runId) is now the PRIMARY path — command_audit is keyed by the
         // real workflow runId, so a run-keyed lookup returns this run's actual governed nodes/outcomes.
@@ -113,7 +156,7 @@ open class GovernanceEventEmitter(
         // consumer needs to correlate.
         val nodeOutcome = if (type == "CONFIRMED") "CONFIRMED" else "RESTORED"
         val nodes = summarize(runId).ifEmpty { stagedSetpoints().map { it.copy(outcome = nodeOutcome) } }
-        store(slot, GovernanceEvent(type, runId, wf(row), row.engine, status, comp, now(), nodes, defRef = defRefOrNull(runId)))
+        store(slot, GovernanceEvent(type, runId, workflow, engine, status, comp, now(), nodes, defRef = defRefOrNull(runId)))
             ?.let(::send)
     }
 
