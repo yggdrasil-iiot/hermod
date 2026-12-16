@@ -201,3 +201,18 @@ CREATE TABLE IF NOT EXISTS governance_event (
   UNIQUE (execution_instance_id, terminal)
 );
 CREATE INDEX IF NOT EXISTS governance_event_unpublished ON governance_event(scope, position) WHERE published_at IS NULL;
+-- H2 item 7: an execution instance seen terminal whose terminal event is not stored yet. Written in the transaction
+-- that sets run_index.final_status, deleted in the transaction that stores the terminal event. A row survives a failed
+-- compensation query or a failed store, and the emitter retries it on every sweep, frozen run or not.
+CREATE TABLE IF NOT EXISTS event_pending (
+  execution_instance_id text        NOT NULL PRIMARY KEY,
+  stream_id             text,
+  run_id                text        NOT NULL,
+  run_generation        bigint,
+  final_status          text        NOT NULL,                -- the engine status the terminal event is decided from
+  engine                text        NOT NULL,
+  workflow              text        NOT NULL,                -- name:version, as the event carries it
+  created_at            timestamptz NOT NULL DEFAULT now(),
+  attempts              int         NOT NULL DEFAULT 0,
+  last_error            text
+);

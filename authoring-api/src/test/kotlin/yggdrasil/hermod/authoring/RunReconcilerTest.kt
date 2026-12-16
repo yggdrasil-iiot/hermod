@@ -23,6 +23,10 @@ class RunReconcilerTest {
         var markTerminalCalls = 0
         override fun get(runId: String): RunStore.Row? = stored
         override fun markTerminal(runId: String, finalStatus: String, compOutcome: String) { markTerminalCalls++ }
+        val pendingWritten = mutableListOf<GovernanceEventLedger.Pending>()
+        override fun markTerminal(runId: String, finalStatus: String, compOutcome: String, pending: GovernanceEventLedger.Pending) {
+            markTerminalCalls++; pendingWritten += pending
+        }
         override fun refreshCompOutcome(runId: String, compOutcome: String) {}
         override fun snapshotNodeStates(runId: String, states: Map<String, String>) {}
         override fun snapshotCompEvents(runId: String, events: List<CompEventRow>) {}
@@ -74,5 +78,32 @@ class RunReconcilerTest {
         val store = FakeRunStore(row())
         RunReconciler(store, router(FakePort("COMPLETED")), null).reconcile("wf-1")   // no NPE
         assertEquals(1, store.markTerminalCalls)   // archive path unaffected
+    }
+
+    @Test fun `with emit on, the final status is written together with the execution's event-creation pending row`() {
+        val store = FakeRunStore(row().copy(executionInstanceId = "inst"))
+        RunReconciler(store, router(FakePort("FAILED")), RecordingEmitter()).reconcile("wf-1")
+        assertEquals(1, store.markTerminalCalls)
+        val p = store.pendingWritten.single()
+        assertEquals("inst" to "FAILED", p.slot.executionInstanceId to p.finalStatus)
+        assertEquals("ot-recipe-stage-activate:1" to "temporal", p.workflow to p.engine)
+    }
+
+    @Test fun `the sweep drains creation-pending executions even when no run is left to reconcile`() {
+        val drained = mutableListOf<String>()
+        val emitter = object : GovernanceEventEmitter(
+            SparkplugEdgeSession(FakeEdgeNodeTransport(), "Hermod", "Governance", { emptyList() }),
+            object : GovernanceEventLedger({ error("no db") }) {},
+            { GovernanceEventLedger.Slot("inst", null, it.runId, null) }, { emptyList() },
+        ) {
+            override fun flushPending(limit: Int) {}
+            override fun logBacklog() {}
+            override fun drainCreationPending(portOf: (String) -> EnginePort, limit: Int) { drained += "drain" }
+        }
+        val frozenOnly = object : RunStore({ error("no db") }) {
+            override fun archivedOrInFlight(graceMs: Long, limit: Int): List<Row> = emptyList()   // every run already frozen
+        }
+        RunReconciler(frozenOnly, router(FakePort("COMPLETED")), emitter).sweep()
+        assertEquals(listOf("drain"), drained)
     }
 }

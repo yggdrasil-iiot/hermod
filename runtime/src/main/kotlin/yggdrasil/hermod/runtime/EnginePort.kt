@@ -12,6 +12,13 @@ interface EnginePort {
     fun queryCompensationTimeline(workflowId: String): List<CompensationEvent>  // v0.4c: ordered compensation results
     fun awaitResult(workflowId: String): WorkflowOutput
 
+    /**
+     * R01 / H2 item 9: the compensation timeline of one execution of [workflowId]. An engine whose retry resumes the
+     * same execution (Temporal) has one timeline per workflowId; an engine that re-runs keeps one per execution.
+     */
+    fun queryCompensationTimeline(workflowId: String, executionInstanceId: String): List<CompensationEvent> =
+        queryCompensationTimeline(workflowId)
+
     /** R01 D4: true when a retry re-runs the whole workflow as a new execution (Conductor); false for a resume. */
     val retryStartsNewExecution: Boolean get() = false
 

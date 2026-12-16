@@ -80,9 +80,16 @@ class ConductorEnginePort(
     // the legacy id for a run started before R01. Earlier executions keep their own rows (R01 D10).
     override fun queryCompensationTimeline(workflowId: String): List<CompensationEvent> {
         val instance = starter.executionInstanceOf(workflowId) ?: CompLedger.legacyInstanceId(workflowId)
-        return ledger.readTimeline(instance).map {
-            CompensationEvent(it.index, it.nodeId, it.blockId, it.version, it.outcome, it.atMillis)
-        }
+        return timelineOf(instance)
+    }
+
+    // H2 item 9: the timeline of the named execution, never the run's current one. A legacy slot ("legacy:<runId>",
+    // a run recorded before R01) maps to the comp ledger's own legacy id for that workflow.
+    override fun queryCompensationTimeline(workflowId: String, executionInstanceId: String): List<CompensationEvent> =
+        timelineOf(if (executionInstanceId.startsWith("legacy:")) CompLedger.legacyInstanceId(workflowId) else executionInstanceId)
+
+    private fun timelineOf(instance: String) = ledger.readTimeline(instance).map {
+        CompensationEvent(it.index, it.nodeId, it.blockId, it.version, it.outcome, it.atMillis)
     }
 
     // Conductor retry is a whole-run re-run (no PARKED node), which R01 D4 makes a new execution.

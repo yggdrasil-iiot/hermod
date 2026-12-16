@@ -27,9 +27,11 @@ class GovernanceEventEmitterTest {
     /** In-memory [GovernanceEventLedger] (no DB): same slot rule (D6), gapless positions, same unpublished filter. */
     private class FakeLedger : GovernanceEventLedger({ error("no db in unit test") }) {
         val rows = mutableListOf<Stored>()
+        val pending = linkedMapOf<String, Pending>()
         override fun append(slot: Slot, eventType: String, occurredAt: Long, render: (String, Long) -> String): Stored? {
             val terminal = isTerminal(eventType)
-            if (has(slot.executionInstanceId, terminal)) return null
+            if (has(slot.executionInstanceId, terminal)) { if (terminal) pending.remove(slot.executionInstanceId); return null }
+            if (terminal) pending.remove(slot.executionInstanceId)
             val id = "evt-${rows.size + 1}"; val pos = rows.size + 1L
             return Stored(id, slot.scope, pos, slot.executionInstanceId, slot.runId, slot.runGeneration, eventType,
                 if (terminal) 2 else 1, occurredAt, render(id, pos), null).also { rows += it }
@@ -42,6 +44,13 @@ class GovernanceEventEmitterTest {
         override fun unpublished(limit: Int) = rows
             .filter { it.publishedAt == null && !(it.eventType == "RECONCILING" && has(it.executionInstanceId, true)) }
             .sortedBy { it.position }.take(limit)
+        override fun creationPending(limit: Int) = pending.values.take(limit)
+        override fun creationFailed(executionInstanceId: String, error: String) {
+            pending[executionInstanceId]?.let { pending[executionInstanceId] = it.copy(attempts = it.attempts + 1, lastError = error) }
+        }
+        override fun releasePending(executionInstanceId: String) { pending.remove(executionInstanceId) }
+        /** What RunStore.markTerminal writes with the final status: nothing when the terminal event is already stored. */
+        fun markPending(p: Pending) { if (!has(p.slot.executionInstanceId, true)) pending.putIfAbsent(p.slot.executionInstanceId, p) }
         fun stored(runId: String, type: String) = rows.single { it.runId == runId && it.eventType == type }
         fun published(runId: String, type: String) = rows.any { it.runId == runId && it.eventType == type && it.publishedAt != null }
         /** Test helper: a terminal event already stored for the run's instance. */
@@ -63,10 +72,18 @@ class GovernanceEventEmitterTest {
         val status: String,
         val nodeStates: Map<String, String> = emptyMap(),
         val timeline: List<CompensationEvent> = emptyList(),
+        var compFails: Boolean = false,
+        val timelines: Map<String, List<CompensationEvent>> = emptyMap(),   // per execution instance, when given
     ) : EnginePort {
+        val compQueries = mutableListOf<String>()
         override fun queryStatus(workflowId: String) = status
         override fun queryNodeStates(workflowId: String) = nodeStates
         override fun queryCompensationTimeline(workflowId: String) = timeline
+        override fun queryCompensationTimeline(workflowId: String, executionInstanceId: String): List<CompensationEvent> {
+            compQueries += executionInstanceId
+            if (compFails) throw RuntimeException("comp ledger unreachable")
+            return timelines[executionInstanceId] ?: timeline
+        }
         override fun start(workflowId: String, input: WorkflowInput): String = nope()
         override fun signalApproval(workflowId: String) = nope()
         override fun signalReject(workflowId: String, reason: String) = nope()
@@ -319,5 +336,59 @@ class GovernanceEventEmitterTest {
         val s = CapturingSession(); val log = FakeLedger()
         emitter(s, log).observe("wf-1", row(instance = null), FakePort("COMPLETED"))
         assertEquals("legacy:wf-1", s.events.single().executionInstanceId)
+    }
+
+    // ---- H2 item 7 and 9: event-creation pending ----
+
+    private val compensated = listOf(CompensationEvent(0, "stage", "opcua.write", "1", "COMPENSATED", 5L))
+
+    @Test fun `a failed compensation query stores nothing and keeps the execution pending, and never decides NONE`() {
+        val s = CapturingSession(); val log = FakeLedger(); val e = emitter(s, log)
+        val port = FakePort("FAILED", compFails = true)
+        e.observe("wf-1", row(), port)                                   // first sight: the query fails
+        log.markPending(e.pendingFor(row(), "FAILED"))                   // what markTerminal writes in the same tx
+        repeat(3) { e.drainCreationPending({ port }) }                    // run frozen or not: the sweep keeps trying
+        assertTrue(log.rows.isEmpty())
+        assertTrue(s.events.isEmpty())
+        assertEquals(3, log.pending.getValue("inst-wf-1").attempts)
+        port.compFails = false                                            // the ledger is reachable again
+        e.drainCreationPending({ FakePort("FAILED", timeline = compensated) })
+        assertEquals(listOf("RECON_FAILED"), s.events.map { it.type })
+        assertEquals("COMPENSATED", s.events[0].compOutcome)
+        assertTrue(log.pending.isEmpty())                                 // stored and released together
+    }
+
+    @Test fun `an empty timeline that was read is NONE, and the terminal event is created from the pending row alone`() {
+        val s = CapturingSession(); val log = FakeLedger(); val e = emitter(s, log)
+        log.markPending(e.pendingFor(row(), "COMPLETED"))
+        e.drainCreationPending({ FakePort("RUNNING") })                   // the status comes from the row, not the engine now
+        assertEquals("CONFIRMED", s.events.single().type)
+        assertEquals("NONE", s.events[0].compOutcome)
+        assertEquals("COMPLETED", s.events[0].status)
+        assertEquals("ot-recipe-stage-activate:1", s.events[0].workflow)
+        assertEquals("inst-wf-1", s.events[0].executionInstanceId)
+    }
+
+    @Test fun `the compensation timeline is read for the pinned execution, not the run's current one`() {
+        val s = CapturingSession(); val log = FakeLedger(); val e = emitter(s, log)
+        val a = row(instance = "inst-A"); val b = row(instance = "inst-B")
+        log.markPending(e.pendingFor(a, "FAILED"))                        // A ended compensated; B re-ran clean since
+        val port = FakePort("COMPLETED", timelines = mapOf("inst-A" to compensated, "inst-B" to emptyList()))
+        e.observe("wf-1", b, port)                                        // B's terminal, decided live
+        e.drainCreationPending({ port })                                  // A's terminal, from its pending row
+        assertEquals(listOf("inst-B", "inst-A"), port.compQueries)
+        val byInstance = s.events.associateBy { it.executionInstanceId }
+        assertEquals("CONFIRMED" to "NONE", byInstance.getValue("inst-B").let { it.type to it.compOutcome })
+        assertEquals("RECON_FAILED" to "COMPENSATED", byInstance.getValue("inst-A").let { it.type to it.compOutcome })
+    }
+
+    @Test fun `a pending execution whose terminal event is already stored is released without a second event`() {
+        val s = CapturingSession(); val log = FakeLedger(); val e = emitter(s, log)
+        log.claim("wf-1", "CONFIRMED")
+        log.pending["inst-wf-1"] = e.pendingFor(row(), "COMPLETED")       // a row left by a crash between the two
+        e.drainCreationPending({ FakePort("COMPLETED") })
+        assertTrue(log.pending.isEmpty())
+        assertTrue(s.events.isEmpty())
+        assertEquals(1, log.rows.size)
     }
 }
