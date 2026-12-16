@@ -29,10 +29,21 @@
 #               terminal) with emit dropped; restart broker -> a fresh veto run's twin annotation resumes.
 #   T5 idem   : exactly one terminal governance_event row per execution instance; retry path (POST /runs/{id}/retry).
 #
-# Run from the hermod repo root with the main stack up (postgres+temporal ALREADY RUNNING) + a twin checkout:
-#   docker compose up -d          # (postgres 15432 + temporal 7233 — reused, NOT restarted here)
+# E07 and E08 (implementation plan section 10; H2, H3, T2, T3) run after H3 on Conductor runs of the comp-timeline
+# fixture and one Temporal run, with the same twin. Every case prints one "[CASE] <id> PASS|FAIL|BLOCKED" line and
+# goes into build/outbound-emit-gate/reports/<run-id>/summary.json (versions.json names the commits and images).
+# Fault injection: broker stop/start, Hermod API restarts, a trigger that refuses the first store of a terminal
+# event, the 'comp-query' and 'rerun-id' fault_inject hooks of ConductorEnginePort, a held lock on the stream's
+# event counter, and two legacy conflicting terminal rows written into the ledger. rerunWorkflow requests and
+# getWorkflow reads are counted by scripts/lib/conductor_count_proxy.py between the API and Conductor.
+#
+# Run from the hermod repo root with the main stack up (postgres + temporal + conductor ALREADY RUNNING) + a twin
+# checkout:
+#   docker compose up -d postgres temporal conductor   # reused, NOT restarted here
 #   TWIN_DIR="/path/to/resequence-twin-lab" bash scripts/run-outbound-emit-gate.sh
 #   # expect: [GATE] PASS run-outbound-emit-gate.sh ... exit 0
+# HERMOD_EMIT_BROKER_PORT moves the broker's host port (default 1883) when 1883 is taken; a port that stays taken is
+# BLOCKED, not FAIL.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Shared gate helpers (native_path, psql_q, kill_jvms_by, wait_for_log, wait_http_ok, wait_tcp).
@@ -64,18 +75,87 @@ export HERMOD_REQUIRE_ATTESTATION=0   # this gate feeds an unsigned canonical; i
 # forwardHermodEnv also forwards HERMOD_EMIT_* to the worker, which ignores them (it does not emit). The
 # :authoring-api `run` task forwards every HERMOD_* var from the live shell (authoring-api/build.gradle.kts),
 # so EmitConfig.on()/System.getenv see HERMOD_EMIT_* in the control-plane JVM.
+export HERMOD_EMIT_BROKER_PORT="${HERMOD_EMIT_BROKER_PORT:-1883}"   # host port of the broker (scripts/compose/broker.yml)
+BROKER_PORT="$HERMOD_EMIT_BROKER_PORT"
 export HERMOD_EMIT_MODE="${HERMOD_EMIT_MODE:-1}"
-export HERMOD_EMIT_MQTT_URL="${HERMOD_EMIT_MQTT_URL:-tcp://localhost:1883}"
+export HERMOD_EMIT_MQTT_URL="${HERMOD_EMIT_MQTT_URL:-tcp://localhost:$BROKER_PORT}"
 export HERMOD_EMIT_GROUP="${HERMOD_EMIT_GROUP:-Hermod}"
 export HERMOD_EMIT_EDGE="${HERMOD_EMIT_EDGE:-Governance}"
-MQTT_TCP="tcp://localhost:1883"
+MQTT_TCP="tcp://localhost:$BROKER_PORT"
 SFX="$(date +%s)"   # unique per invocation — reconcile workflowIds never collide with a stuck run's leftovers
+# Conductor (E07/E08). The API reaches Conductor through the counting proxy; the Conductor workers go direct.
+CSERVER="${CONDUCTOR_BASE:-http://localhost:18088}"
+PROXY_PORT="${HERMOD_GATE_PROXY_PORT:-18089}"
+export HERMOD_CONDUCTOR_URL="http://localhost:$PROXY_PORT/api"
+export CONDUCTOR_SERVER_URL="${CONDUCTOR_SERVER_URL:-$CSERVER/api}"
+PY="${PYTHON:-python}"; command -v "$PY" >/dev/null 2>&1 || PY=python3
 
 FIX="scripts/fixtures/compose"
 API="http://localhost:18090"
 DRIFT="http://localhost:8081/api/drift"
 WORK="build/outbound-emit-gate"
 mkdir -p "$WORK"
+CHECK="scripts/lib/emit_recovery_check.py"
+
+# ---- Per-case results (summary.json + versions.json under $WORK/reports/<run-id>/) -------------------------------
+# Every case below prints one "[CASE] <id> PASS|FAIL|BLOCKED" line. A case not reached because an earlier one failed
+# or was blocked is BLOCKED in the summary; nothing is skipped silently. fail() ends the run as FAIL of the current
+# case, blocked() as BLOCKED (a missing prerequisite); both exit non-zero.
+RUN_ID="${GATE_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
+REPORT="$WORK/reports/$RUN_ID"; mkdir -p "$REPORT"; : > "$REPORT/cases.jsonl"
+ALL_CASES="gate-T1 gate-T2 gate-T3 gate-T4 gate-T5 gate-H3 \
+E07-H2-01-resend E07-H2-01-claim-fail E07-H2-03-pending-not-none E07-H2-03-rerun-once E07-H2-03-instance-id \
+E07-H2-01-ledger-vs-engine E07-T3-keeps-B E07-H2-04-delayed-commit E07-H2-04-delayed-rollback E07-H3-01-paging \
+E07-H3-04-read-only E08-resume-keeps-id E08-rerun-new-id E08-missing-id E08-stale-id E08-rerun-count-control \
+E08-old-generation-ignored E07-consistency E07-negative-controls E07-T3-replay E07-T3-03-reconnect \
+E08-conflict-confirmed-first E08-conflict-failed-first E08-conflict-consistent E08-H2-06-legacy"
+CUR_CASE=""; CUR_EXPECT=""; CUR_INPUT=""; CUR_T0=0; FIRST_STOP=""
+now_ms() { "$PY" -c 'import time; print(int(time.time() * 1000))'; }
+case_begin() {  # $1=caseId $2=expected result $3..=input descriptors (hashed)
+  CUR_CASE="$1"; CUR_EXPECT="$2"; shift 2; CUR_INPUT="$(printf '%s\n' "$CUR_CASE" "$@" | sha256sum | cut -c1-64)"
+  CUR_T0=$(now_ms); echo "[GATE] ----- case $CUR_CASE: expect $CUR_EXPECT"
+}
+case_record() {  # $1=result $2=actual $3=skip/stop reason
+  local dur=$(( $(now_ms) - CUR_T0 ))
+  "$PY" - "$REPORT/cases.jsonl" "$CUR_CASE" "$1" "$CUR_EXPECT" "$2" "$3" "$CUR_INPUT" "$dur" <<'PY'
+import json, sys
+f, case, result, expected, actual, reason, h, dur = sys.argv[1:9]
+with open(f, "a", encoding="utf-8") as out:
+    out.write(json.dumps({"caseId": case, "result": result, "expected": expected, "actual": actual,
+                          "skipReason": reason or None, "inputSha256": h, "durationMs": int(dur)}) + "\n")
+PY
+  echo "[CASE] $CUR_CASE $1 — $2${3:+ ($3)}"
+}
+case_pass() { case_record PASS "$1" ""; CUR_CASE=""; }
+# Writes summary.json: the recorded cases plus every planned case not reached, as BLOCKED.
+write_summary() {
+  local overall="$1"
+  "$PY" - "$REPORT" "$overall" "$FIRST_STOP" $ALL_CASES <<'PY' || true
+import json, sys, os
+rep, overall, stop, planned = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+cases = [json.loads(l) for l in open(os.path.join(rep, "cases.jsonl"), encoding="utf-8") if l.strip()]
+seen = {c["caseId"] for c in cases}
+for p in planned:
+    if p not in seen:
+        cases.append({"caseId": p, "result": "BLOCKED", "expected": None, "actual": None,
+                      "skipReason": "not reached: " + (stop or "the run stopped early"), "inputSha256": None,
+                      "durationMs": 0})
+counts = {r: sum(1 for c in cases if c["result"] == r) for r in ("PASS", "FAIL", "BLOCKED")}
+json.dump({"gate": "run-outbound-emit-gate.sh", "result": overall, "counts": counts, "cases": cases},
+          open(os.path.join(rep, "summary.json"), "w", encoding="utf-8"), indent=2)
+print("[GATE] summary: %s (PASS %d, FAIL %d, BLOCKED %d) -> %s" % (overall, counts["PASS"], counts["FAIL"],
+      counts["BLOCKED"], os.path.join(rep, "summary.json")))
+PY
+}
+write_versions() {
+  { printf '{"hermod":"%s","hermodDirty":%s,' "$(git rev-parse HEAD)" "$([ -z "$(git status --porcelain)" ] && echo false || echo true)"
+    printf '"twin":"%s",' "$(git -C "$TWIN_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+    printf '"images":['
+    docker images --digests --format '{{json .}}' 2>/dev/null \
+      | "$PY" -c 'import json,sys; print(",".join(json.dumps(r["Repository"]+":"+r["Tag"]+"@"+r["Digest"]) for r in map(json.loads, sys.stdin) if any(k in r["Repository"] for k in ("hivemq","postgres","temporal","conductor"))))'
+    printf ']}\n'
+  } > "$REPORT/versions.json" 2>/dev/null || true
+}
 # H3 recovery API: one registered stream (R01 D2) and two bearer tokens made for this run only, kept as SHA-256 in the
 # token file (contract D2). The worker and the API both read HERMOD_STREAM_REGISTRY, so events carry stream line-1.
 RECOVERY_DIR="$WORK/recovery"; mkdir -p "$RECOVERY_DIR"
@@ -115,36 +195,70 @@ CAP="$WORK/emit-capture.log"       # :opcua:emitProbe capture output (one line p
 
 BROKER_COMPOSE="$(native_path scripts/compose/broker.yml)"
 PROBE_PID=""
+PROXY_PID=""
+CWORKER_LOG="$WORK/conductor-worker.log"
+PROXY_LOG="$WORK/conductor-proxy.jsonl"
+: > "$PROXY_LOG"
 
 # psql_q, kill_jvms_by, native_path, wait_* come from scripts/lib/gate-common.sh (sourced above).
 cleanup() {
+  local rc=$?
+  # An unexpected exit (a command failing under set -e outside fail/blocked) still leaves a summary, as FAIL.
+  if [ ! -f "$REPORT/summary.json" ]; then
+    if [ "$rc" = "0" ]; then CUR_CASE=""; FIRST_STOP="exit 0 without a summary"; fi
+    stop_with FAIL "the gate exited with status $rc outside a check (see the log above)" || true
+  fi
   kill_jvms_by "yggdrasil.hermod.authoring.AuthoringApplicationKt" || true
   kill_jvms_by "yggdrasil.hermod.app.WorkerKt" || true
+  kill_jvms_by "yggdrasil.hermod.conductor.ConductorWorkerMainKt" || true
   kill_jvms_by "yggdrasil.hermod.opcua.SimMainKt" || true
   kill_jvms_by "yggdrasil.hermod.opcua.emit.EmitProbeMain" || true
   kill_jvms_by "ResequenceTwinControlApplication" || true
   [ -n "$PROBE_PID" ] && { taskkill //F //T //PID "$PROBE_PID" >/dev/null 2>&1 || kill "$PROBE_PID" >/dev/null 2>&1 || true; }
+  [ -n "$PROXY_PID" ] && { kill_pid_tree "$PROXY_PID" || true; }
+  [ -s "$WORK/proxy.pid" ] && { kill_pid_tree "$(cat "$WORK/proxy.pid")" || true; rm -f "$WORK/proxy.pid"; }
+  # The trigger and fault rows below are this gate's own test fixtures; leave the shared database without them.
+  psql_q "DROP TRIGGER IF EXISTS gate_event_claim_fault ON governance_event; DROP FUNCTION IF EXISTS gate_event_claim_fault()" >/dev/null 2>&1 || true
   docker compose -f "$BROKER_COMPOSE" down >/dev/null 2>&1 || true
+  rm -f "$RECOVERY_DIR/twin.token"   # the run's bearer token; only its SHA-256 stays in tokens.jsonl
+  write_versions
 }
 trap cleanup EXIT
 
+stop_with() {  # $1=FAIL|BLOCKED $2=reason
+  [ -z "$FIRST_STOP" ] && FIRST_STOP="${CUR_CASE:-setup} $1: $2"
+  if [ -n "$CUR_CASE" ]; then case_record "$1" "$2" "$( [ "$1" = BLOCKED ] && echo "$2" )"
+  else echo "[CASE] setup $1 — $2"; fi
+  write_summary "$1"
+}
 fail() {
   echo "[GATE] FAIL: $*"
+  stop_with FAIL "$*"
   echo "--- worker log tail ---"; tail -40 "$WORKER_LOG" 2>/dev/null || true
   echo "--- api log tail ---";    tail -40 "$API_LOG"    2>/dev/null || true
+  echo "--- conductor worker log tail ---"; tail -20 "$CWORKER_LOG" 2>/dev/null || true
   echo "--- sim log tail ---";    tail -20 "$SIM_LOG"    2>/dev/null || true
   echo "--- twin log tail ---";   tail -40 "$TWIN_LOG"   2>/dev/null || true
   echo "--- probe log tail ---";  tail -10 "$PROBE_LOG"  2>/dev/null || true
   echo "--- capture tail ---";    tail -10 "$CAP"        2>/dev/null || true
   exit 1
 }
+blocked() {  # a missing prerequisite: never PASS, never FAIL
+  echo "[GATE] BLOCKED: $*"
+  stop_with BLOCKED "$*"
+  exit 2
+}
 
 # Cross-repo dependency: the twin checkout (the dir containing control/pom.xml). Fail-closed if unset/missing.
 TWIN_DIR="${TWIN_DIR:-/path/to/resequence-twin-lab}"
-[ -f "$TWIN_DIR/control/pom.xml" ] || fail "no control/pom.xml under TWIN_DIR='$TWIN_DIR' — point TWIN_DIR at the resequence-twin-lab checkout"
+[ -f "$TWIN_DIR/control/pom.xml" ] || blocked "no control/pom.xml under TWIN_DIR='$TWIN_DIR' — point TWIN_DIR at the resequence-twin-lab checkout"
 # Windows-mixed canonical path so the twin JVM resolves it (an MSYS /c/... path breaks a native JVM -D).
 CANON="$(native_path "$(pwd)/model/recipe-setpoints.yaml")"
-[ -f "$CANON" ] || fail "missing canonical $CANON"
+[ -f "$CANON" ] || blocked "missing canonical $CANON"
+command -v mvn >/dev/null 2>&1 || blocked "mvn is not on PATH (the twin runs with mvn spring-boot:run)"
+docker compose exec -T postgres pg_isready -U hermod >/dev/null 2>&1 || blocked "the compose postgres service is not running"
+curl -sf "$CSERVER/health" 2>/dev/null | grep -q '"healthy":true' \
+  || blocked "Conductor is not healthy at $CSERVER (docker compose up -d conductor)"
 
 echo "[GATE] db=$HERMOD_DB_URL ; opcua=$HERMOD_OPCUA_URL ; mqtt=$MQTT_TCP ; group/edge=$HERMOD_EMIT_GROUP/$HERMOD_EMIT_EDGE ; twin=$TWIN_DIR"
 
@@ -153,14 +267,21 @@ echo "[GATE] step 0: schemas (registry incl. governance_event + app command_audi
 docker compose exec -T postgres psql -U hermod -d hermod < registry/src/main/resources/registry-schema.sql >/dev/null
 docker compose exec -T postgres psql -U hermod -d hermod < app/src/main/resources/schema.sql >/dev/null
 psql_q "DROP TABLE IF EXISTS fault_inject; CREATE TABLE fault_inject (block_id text NOT NULL, phase text NOT NULL DEFAULT 'forward', PRIMARY KEY (block_id, phase))" >/dev/null
-psql_q "TRUNCATE target_rows, source_rows, workflow_def, run_index, fault_inject, command_audit, governance_event, event_counter, event_pending" >/dev/null
+psql_q "TRUNCATE target_rows, source_rows, workflow_def, run_index, fault_inject, command_audit, governance_event, event_counter, event_pending, execution_instance, execution_request, stream_counter, comp_ledger" >/dev/null
 echo "[GATE] schemas ensured; state reset (postgres+temporal reused from the main compose — not restarted)"
 
 # ---------------------------------------------------------------------------
-echo "[GATE] step 1: start the MQTT broker (broker.yml, hivemq-ce:latest) + wait for :1883"
+echo "[GATE] step 1: start the MQTT broker (broker.yml, hivemq-ce:latest) + wait for :$BROKER_PORT"
+# Another process holding the port is a missing prerequisite, not a failure of this gate.
+if bash -c "echo > /dev/tcp/localhost/$BROKER_PORT" >/dev/null 2>&1; then
+  blocked "host port $BROKER_PORT is already in use (set HERMOD_EMIT_BROKER_PORT to a free port)"
+fi
+for p in "$PROXY_PORT" 18090 8081; do
+  bash -c "echo > /dev/tcp/localhost/$p" >/dev/null 2>&1 && blocked "host port $p is already in use"
+done
 docker compose -f "$BROKER_COMPOSE" up -d >/dev/null 2>&1 || fail "failed to start the broker (broker.yml)"
-wait_tcp localhost 1883 60 || { docker compose -f "$BROKER_COMPOSE" logs --tail 40 2>/dev/null || true; fail "broker did not open :1883"; }
-echo "[GATE] broker up on :1883"
+wait_tcp localhost "$BROKER_PORT" 60 || { docker compose -f "$BROKER_COMPOSE" logs --tail 40 2>/dev/null || true; fail "broker did not open :$BROKER_PORT"; }
+echo "[GATE] broker up on :$BROKER_PORT"
 
 # ---------------------------------------------------------------------------
 echo "[GATE] step 2: start the embedded Milo OPC-UA sim (shared by hermod write + twin read)"
@@ -178,7 +299,7 @@ seed_canonical() { perturb "$RPM_NODE" 1500; perturb "$TEMP_NODE" 200; }   # can
 
 # ---------------------------------------------------------------------------
 echo "[GATE] step 3: build worker + API + probe (compile :opcua test classes so the background probe starts fast)"
-./gradlew -q --no-daemon :app:build -x test :authoring-api:build -x test :opcua:testClasses >/dev/null
+./gradlew -q --no-daemon :app:build -x test :authoring-api:build -x test :conductor-runtime:build -x test :opcua:testClasses >/dev/null
 
 # Start the Paho+Tahu capture probe BEFORE the twin/API so it catches the (non-retained) startup NBIRTH.
 # CONTROLLER: the probe must be CONNECTED before the API births. It is started well ahead of the twin+worker+API
@@ -187,7 +308,7 @@ echo "[GATE] step 3: build worker + API + probe (compile :opcua test classes so 
 # an NBIRTH before applying an NDATA, since HermodGovernanceSubscriber ignores NDATA until birthSeen.)
 CAP_OUT="$(native_path "$(pwd)/$CAP")"
 echo "[GATE] step 4: start the Sparkplug capture probe (:opcua:emitProbe capture) -> $CAP"
-./gradlew -q --no-daemon :opcua:emitProbe -Pmode=capture -PmqttUrl="$MQTT_TCP" -Pgrp="$HERMOD_EMIT_GROUP" -Pedg="$HERMOD_EMIT_EDGE" -Pout="$CAP_OUT" -Psecs=1200 >"$PROBE_LOG" 2>&1 &
+./gradlew -q --no-daemon :opcua:emitProbe -Pmode=capture -PmqttUrl="$MQTT_TCP" -Pgrp="$HERMOD_EMIT_GROUP" -Pedg="$HERMOD_EMIT_EDGE" -Pout="$CAP_OUT" -Psecs=5400 >"$PROBE_LOG" 2>&1 &
 PROBE_PID=$!
 
 # Twin BEFORE the hermod API (Sparkplug host rule + non-retained NBIRTH): the twin subscriber ignores NDATA
@@ -195,10 +316,13 @@ PROBE_PID=$!
 # the host catches the startup NBIRTH and can annotate findings.
 echo "[GATE] step 5: start twin control (drift + hermod governance subscribe enabled)"
 : > "$TWIN_LOG"
-( cd "$TWIN_DIR" && mvn -q -f control/pom.xml spring-boot:run \
-    -Dspring-boot.run.jvmArguments="-Dpbs.drift.recipe.enabled=true -Dpbs.drift.recipe.canonical-path='$CANON' -Dpbs.drift.recipe.opcua.endpoint=opc.tcp://localhost:48400 -Dhermod.subscribe.enabled=true -Dhermod.subscribe.mqtt-url=$MQTT_TCP -Dhermod.subscribe.group=$HERMOD_EMIT_GROUP -Dhermod.subscribe.edge=$HERMOD_EMIT_EDGE -Dhermod.subscribe.stream=line-1 -Dhermod.subscribe.equipment-ref=gate-line-1 -Dhermod.subscribe.state-file='$TWIN_STATE' -Dhermod.subscribe.recovery.url=$API -Dhermod.subscribe.recovery.token-file='$TWIN_TOKEN_FILE' -Dhermod.subscribe.recovery.interval-ms=5000" \
-  ) >"$TWIN_LOG" 2>&1 &
-wait_http_ok "$DRIFT" 120 || { tail -40 "$TWIN_LOG" 2>/dev/null || true; fail "twin /api/drift not up"; }
+start_twin() {  # starts the twin on $TWIN_STATE, appending to $TWIN_LOG (E07 restarts it on a fresh state file)
+  ( cd "$TWIN_DIR" && mvn -q -f control/pom.xml spring-boot:run \
+      -Dspring-boot.run.jvmArguments="-Dpbs.drift.recipe.enabled=true -Dpbs.drift.recipe.canonical-path='$CANON' -Dpbs.drift.recipe.opcua.endpoint=opc.tcp://localhost:48400 -Dhermod.subscribe.enabled=true -Dhermod.subscribe.mqtt-url=$MQTT_TCP -Dhermod.subscribe.group=$HERMOD_EMIT_GROUP -Dhermod.subscribe.edge=$HERMOD_EMIT_EDGE -Dhermod.subscribe.stream=line-1 -Dhermod.subscribe.equipment-ref=gate-line-1 -Dhermod.subscribe.state-file='$TWIN_STATE' -Dhermod.subscribe.recovery.url=$API -Dhermod.subscribe.recovery.token-file='$TWIN_TOKEN_FILE' -Dhermod.subscribe.recovery.interval-ms=5000" \
+    ) >>"$TWIN_LOG" 2>&1 &
+  wait_http_ok "$DRIFT" 120 || { tail -40 "$TWIN_LOG" 2>/dev/null || true; fail "twin /api/drift not up"; }
+}
+start_twin
 echo "[GATE] twin up on 8081 (drift + hermod subscribe)"
 
 echo "[GATE] step 6: start worker (DIRECT R1 apply — HERMOD_APPLY_MODE=direct) then API (emits NBIRTH)"
@@ -206,6 +330,16 @@ echo "[GATE] step 6: start worker (DIRECT R1 apply — HERMOD_APPLY_MODE=direct)
 HERMOD_WORKER_NAME=emit-w ./gradlew -q --no-daemon :app:run >"$WORKER_LOG" 2>&1 &
 wait_for_log "$WORKER_LOG" "starting; polling" 60 || fail "worker did not reach 'starting; polling'"
 echo "[GATE] worker up"
+
+# Conductor workers (E07/E08 Conductor runs) and the counting proxy the API talks to Conductor through.
+: > "$CWORKER_LOG"
+HERMOD_WORKER_NAME=emit-cw ./gradlew -q --no-daemon :conductor-runtime:run >"$CWORKER_LOG" 2>&1 &
+wait_for_log "$CWORKER_LOG" "conductor workers polling" 60 || fail "conductor workers did not reach 'conductor workers polling'"
+rm -f "$WORK/proxy.pid"
+"$PY" scripts/lib/conductor_count_proxy.py "$PROXY_PORT" "$CSERVER" "$(native_path "$(pwd)/$PROXY_LOG")" "$(native_path "$(pwd)/$WORK/proxy.pid")" >"$WORK/proxy.out" 2>&1 &
+PROXY_PID=$!
+wait_http_ok "http://localhost:$PROXY_PORT/health" 20 1 || fail "the Conductor counting proxy did not answer on :$PROXY_PORT"
+echo "[GATE] conductor workers polling; counting proxy :$PROXY_PORT -> $CSERVER"
 
 : > "$API_LOG"
 ./gradlew -q --no-daemon :authoring-api:run >"$API_LOG" 2>&1 &
@@ -225,6 +359,9 @@ echo "[GATE] sleeping ${SLEEP_S}s for poll-bind..."
 sleep "$SLEEP_S"
 grep -q "\[worker\] bound workflow ot-recipe-stage-activate@1.0.0" "$WORKER_LOG" || fail "worker did not poll-bind the saga"
 echo "[GATE] worker poll-bound ot-recipe-stage-activate@1.0.0"
+# E07/E08 runs comp-timeline (db.read -> db.upsert -> notify.email -> transform.map) on Conductor and Temporal.
+SAVE_CODE=$(curl -s -o "$WORK/save_ct.json" -w '%{http_code}' -X POST "$API/api/workflows?version=1.0.0" -H 'Content-Type: application/json' --data-binary "@$FIX/comp-timeline.json")
+[ "$SAVE_CODE" = "200" ] || fail "save comp-timeline@1.0.0 expected 200, got $SAVE_CODE ($(cat "$WORK/save_ct.json"))"
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -265,6 +402,7 @@ echo "[GATE] ===== T1: happy — drift -> reconcile -> approve -> CONFIRMED emit
 # NOT assert RECONCILING (on the wire or the ledger). Loop proof = command_audit CONFIRMED + governance_event
 # CONFIRMED + drift cleared. If a RECONCILING event is wanted, the emitter (or the human-gate node-state
 # signal) must change — reporting per your #4 request.
+case_begin gate-T1 "audit CONFIRMED, CONFIRMED emitted, twin drift cleared" "$(sha256sum "$FIX/ot-recipe-stage-activate.json")" approve
 psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows" >/dev/null
 seed_canonical
 wait_no_drift 10 || { curl -fsS "$DRIFT"; fail "T1 field not clean at baseline"; }
@@ -283,9 +421,11 @@ curl -fsS "$API/api/runs/$RID1?wait=true" | grep -q '"completed":true' || fail "
 wait_emit "$RID1" CONFIRMED 15 || fail "T1 hermod did not emit a CONFIRMED governance event (governance_event)"
 wait_no_drift 20 || { curl -fsS "$DRIFT"; fail "T1 twin drift not cleared after approve"; }
 echo "[GATE] T1 OK: audit CONFIRMED, CONFIRMED emitted, twin drift CLEARED (loop closed)"
+case_pass "run $RID1 CONFIRMED, twin drift cleared"
 
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== T2: veto — reject -> opcua.write RESTORED + RECON_FAILED emitted + twin HOST annotates RECONCILING_FAILED ====="
+case_begin gate-T2 "RESTORED, RECON_FAILED emitted, twin RECONCILING_FAILED" "$(sha256sum "$FIX/ot-recipe-stage-activate.json")" reject
 psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows" >/dev/null
 seed_canonical
 wait_no_drift 10 || { curl -fsS "$DRIFT"; fail "T2 field not clean at baseline"; }
@@ -305,9 +445,11 @@ wait_recon_state RECONCILING_FAILED 25 || { curl -fsS "$DRIFT"; fail "T2 twin HO
 curl -fsS "$DRIFT" | grep -q "\"runId\":\"$RID2\"" || fail "T2 twin annotation missing provenance runId=$RID2"
 wait_drift 10 || { curl -fsS "$DRIFT"; fail "T2 drift should PERSIST after veto"; }
 echo "[GATE] T2 OK: veto restored the field; RECON_FAILED emitted AND applied by the twin host (RECONCILING_FAILED, runId=$RID2); drift persists"
+case_pass "run $RID2 RECON_FAILED, twin RECONCILING_FAILED"
 
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== T3: Sparkplug host-compliance — NBIRTH before any NDATA + rebirth NCMD re-births ====="
+case_begin gate-T3 "NBIRTH before NDATA; rebirth NCMD re-births" capture
 # Ordering from the probe capture (lines: "<KIND> <LastEventType|->"). T1/T2 have produced NDATA lines.
 NB_LINE=$(grep -n '^NBIRTH ' "$CAP" | head -1 | cut -d: -f1)
 ND_LINE=$(grep -n '^NDATA '  "$CAP" | head -1 | cut -d: -f1)
@@ -322,9 +464,11 @@ NB_AFTER="$NB_BEFORE"
 for i in $(seq 1 20); do NB_AFTER=$(grep -c '^NBIRTH ' "$CAP"); [ "$NB_AFTER" -gt "$NB_BEFORE" ] && break; sleep 2; done
 [ "$NB_AFTER" -gt "$NB_BEFORE" ] || fail "T3 no fresh NBIRTH after the rebirth NCMD (before=$NB_BEFORE after=$NB_AFTER)"
 echo "[GATE] T3 OK: NBIRTH-before-NDATA host rule holds; rebirth NCMD re-issued a fresh NBIRTH"
+case_pass "NBIRTH line $NB_LINE < NDATA line $ND_LINE; NBIRTH $NB_BEFORE -> $NB_AFTER after rebirth"
 
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== T4: fail-open — broker DOWN mid-run -> saga still terminal; broker UP -> emit resumes ====="
+case_begin gate-T4 "saga terminal with the broker down; emit and twin annotation resume" broker-stop approve reject
 psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows" >/dev/null
 seed_canonical
 echo "[GATE] T4 stopping the broker (emit must fail-open, saga unaffected)"
@@ -340,7 +484,7 @@ echo "[GATE] T4 saga reached terminal (CONFIRMED) with the broker DOWN — emit 
 
 echo "[GATE] T4 restarting the broker; expect a fresh veto run's twin annotation to resume"
 docker compose -f "$BROKER_COMPOSE" start >/dev/null 2>&1 || fail "T4 could not restart the broker"
-wait_tcp localhost 1883 60 || fail "T4 broker did not reopen :1883"
+wait_tcp localhost "$BROKER_PORT" 60 || fail "T4 broker did not reopen :$BROKER_PORT"
 sleep 8   # allow Paho auto-reconnect on the hermod edge AND the twin subscriber (both isAutomaticReconnect)
 # CONTROLLER: T4-resume requires BOTH Paho clients (hermod PahoEdgeNodeTransport + twin HermodSubscribeConfig,
 # both isAutomaticReconnect=true, cleanSession=true) to re-subscribe after the broker restart. If the twin
@@ -355,9 +499,11 @@ curl -fsS "$API/api/runs/$RID4B?wait=true" | grep -q '"completed":false' || fail
 wait_emit "$RID4B" RECON_FAILED 15 || fail "T4 resume: hermod did not re-emit after broker restart"
 wait_recon_state RECONCILING_FAILED 30 || { curl -fsS "$DRIFT"; fail "T4 resume: twin annotation did not resume after broker restart (see the CONTROLLER note)"; }
 echo "[GATE] T4 OK: fail-open under broker outage; emit + twin annotation resume after restart"
+case_pass "runs $RID4 (broker down) and $RID4B (after restart) as expected"
 
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== T5: idempotency (+ retry path) ====="
+case_begin gate-T5 "one terminal event per execution; backlog 0" "$RID4B"
 # Idempotency: T4B's veto run has exactly one RECON_FAILED row even after extra reconcile passes (write-once).
 for i in $(seq 1 5); do curl -fsS "$API/api/runs/$RID4B" >/dev/null 2>&1 || true; sleep 1; done
 [ "$(emit_count "$RID4B" RECON_FAILED)" = "1" ] || fail "T5 expected exactly one RECON_FAILED governance_event for $RID4B, got $(emit_count "$RID4B" RECON_FAILED)"
@@ -388,9 +534,11 @@ done
 [ "$PEND" = "0" ] || fail "T5 $PEND execution(s) still pending terminal event creation: $(psql_q "SELECT string_agg(run_id || ':' || coalesce(last_error, '-'), ',') FROM event_pending")"
 [ "$UNSENT" = "0" ] || fail "T5 $UNSENT stored terminal event(s) never sent"
 echo "[GATE] T5 backlog OK: 0 pending creation, 0 pending publish"
+case_pass "one RECON_FAILED for $RID4B; 0 pending creation, 0 pending publish"
 
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== H3: recovery API — the ledger of stream line-1 over HTTP, with auth ====="
+case_begin gate-H3 "401/403/400; gapless positions; snapshot at the last position; twin cursor at the last position" line-1
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 [ "$(code "$API/api/governance/events?stream=line-1")" = "401" ] || fail "H3 events without a token must be 401"
 [ "$(code -H "Authorization: Bearer $OTHER_TOKEN" "$API/api/governance/events?stream=line-1")" = "403" ] \
@@ -423,7 +571,562 @@ else
   [ "$TR" = "line-1 False $DB_MAX None" ] || fail "H3 twin recovery is not complete at position $DB_MAX (streamId recovering cursor lastError: $TR)"
   echo "[GATE] H3 twin OK: the twin follows line-1, recovery complete, cursor $DB_MAX = the ledger's last position"
 fi
+[ "$TR" = "none" ] && fail "H3 the twin at TWIN_DIR reports no governanceRecovery; E07/E08 need the T3 twin"
+case_pass "$API_N events served; snapshot at $DB_MAX; twin cursor $DB_MAX"
+
+# ===================================================================================================================
+# E07 / E08 (implementation plan section 10): Hermod and the twin across faults, on Conductor runs of comp-timeline
+# (src db.read -> m db.upsert -> n notify.email -> sink transform.map) and one Temporal run of the same definition.
+# These blocks write no command_audit rows, so every event carries the canonical recipe keys: every event touches the
+# same twin keys as the OT saga above.
+# ===================================================================================================================
+psql_raw() { timeout 60 docker compose exec -T postgres psql -U hermod -d hermod -v ON_ERROR_STOP=1 -tAc "$1" 2>&1 | tr -d '\r'; }
+# A Python expression over one JSON file (d = the document); prints scalars plain and lists/dicts as JSON.
+tq() { "$PY" -c 'import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+try:
+    r = eval(sys.argv[2])
+except (KeyError, IndexError, TypeError):
+    r = None
+print(json.dumps(r, sort_keys=True) if isinstance(r, (dict, list)) else ("" if r is None else r))' "$1" "$2"; }
+gkey() { echo "gate-$1-$SFX-$RANDOM"; }
+ledger_max() { psql_q "SELECT coalesce(max(position),0) FROM governance_event WHERE scope='line-1'"; }
+terminal_of() { psql_q "SELECT count(*) FROM governance_event WHERE execution_instance_id='$1' AND terminal"; }
+terminal_id() { psql_q "SELECT event_id FROM governance_event WHERE execution_instance_id='$1' AND terminal"; }
+pub_of() { psql_q "SELECT coalesce(published_at::text,'null') FROM governance_event WHERE event_id='$1'"; }
+body_sha() { psql_raw "SELECT event_json FROM governance_event WHERE event_id='$1'" | sha256sum | cut -c1-64; }
+proxy_lines() { wc -l < "$PROXY_LOG" | tr -d ' '; }
+crun() {  # $1=Idempotency-Key $2=run body $3=out file -> HTTP code
+  curl -s -o "$3" -w '%{http_code}' -X POST "$API/api/workflows/comp-timeline/1.0.0/run" -H "Idempotency-Key: $1" \
+    -H 'Content-Type: application/json' --data-binary "$2"; }
+cretry() {  # $1=runId $2=Idempotency-Key $3=out file $4=nodeId -> HTTP code
+  curl -s -o "$3" -w '%{http_code}' -X POST "$API/api/runs/$1/retry" -H "Idempotency-Key: $2" \
+    -H 'Content-Type: application/json' --data-binary "{\"nodeId\":\"${4:-}\"}"; }
+# Conductor status read straight from the server (not through the counting proxy).
+cstatus() { curl -fsS "$CSERVER/api/workflow/$1?includeTasks=false" 2>/dev/null | "$PY" -c 'import json, sys; print(json.load(sys.stdin).get("status", ""))'; }
+wait_cstatus() {  # $1=workflowId $2=regex $3=tries
+  local i st=""; for i in $(seq 1 "${3:-60}"); do st=$(cstatus "$1" || true); echo "$st" | grep -Eq "$2" && return 0; sleep 2; done
+  echo "[GATE] Conductor $1 last status: $st"; return 1; }
+wait_terminal() {  # $1=executionInstanceId $2=runId $3=tries (drives the read path too)
+  local i; for i in $(seq 1 "${3:-45}"); do [ "$(terminal_of "$1")" = "1" ] && return 0
+    curl -fsS "$API/api/runs/$2" >/dev/null 2>&1 || true; sleep 2; done; return 1; }
+backlog_zero() {
+  local i; for i in $(seq 1 "${1:-45}"); do
+    [ "$(psql_q "SELECT count(*) FROM event_pending")" = "0" ] \
+      && [ "$(psql_q "SELECT count(*) FROM governance_event WHERE terminal AND published_at IS NULL")" = "0" ] && return 0
+    sleep 2; done; return 1; }
+twin_json() { "$PY" "$CHECK" twin-state "$TWIN_STATE" line-1 > "$1"; }
+twin_has() {  # $1=eventId $2=tries: the twin recorded the event
+  local i; for i in $(seq 1 "${2:-30}"); do twin_json "$WORK/twin_now.json" \
+    && [ "$(tq "$WORK/twin_now.json" "'$1' in d['events']")" = "True" ] && return 0; sleep 2; done; return 1; }
+twin_at_end() {  # $1=tries: the twin's cursor reached the ledger's last position
+  local i m; for i in $(seq 1 "${1:-30}"); do m=$(ledger_max); twin_json "$WORK/twin_now.json" \
+    && [ "$(tq "$WORK/twin_now.json" "d['cursor']")" = "$m" ] && return 0; sleep 2; done; return 1; }
+h3_dump() { "$PY" "$CHECK" h3-all "$API" "$(native_path "$(pwd)/$RECOVERY_DIR/twin.token")" line-1 "$1" "$2" > "$3"; }
+stop_api() { kill_jvms_by "yggdrasil.hermod.authoring.AuthoringApplicationKt" || true; sleep 2; }
+start_api() {
+  echo "----- gate: API start $(date -u +%H:%M:%S) -----" >> "$API_LOG"
+  ./gradlew -q --no-daemon :authoring-api:run >>"$API_LOG" 2>&1 &
+  wait_http_ok "$API/api/workflows" 90 || fail "the API did not come back after a restart"
+}
+restart_api() { stop_api; start_api; }
+cstart() {  # $1=label $2=run body; sets RUN_WF, RUN_EI, RUN_GEN (fails unless 200)
+  local k out code; k=$(gkey "$1"); out="$WORK/run_$1.json"
+  code=$(crun "$k" "$2" "$out"); [ "$code" = "200" ] || fail "$1: start expected 200, got $code: $(cat "$out")"
+  RUN_WF=$(tq "$out" 'd["runId"]'); RUN_EI=$(tq "$out" 'd["executionInstanceId"]'); RUN_GEN=$(tq "$out" 'd.get("runGeneration")')
+  [ -n "$RUN_WF" ] && [ -n "$RUN_EI" ] && [ -n "$RUN_GEN" ] || fail "$1: start answer lacks runId/executionInstanceId/runGeneration: $(cat "$out")"
+}
+psql_q "INSERT INTO source_rows(id,val) VALUES ('a','x'),('b','y') ON CONFLICT(id) DO UPDATE SET val=EXCLUDED.val" >/dev/null
+psql_q "TRUNCATE fault_inject" >/dev/null
+
+# ---------------------------------------------------------------------------------------------------------------
+echo "[GATE] ===== E07: H2-01 redelivery, H2-02 hand-off before published_at, first-store failure ====="
+case_begin E07-H2-01-resend "terminal event stored with the broker down keeps its eventId and body over 2 API restarts and 2 resends; the twin applies it once" conductor broker-stop
+docker compose -f "$BROKER_COMPOSE" stop >/dev/null 2>&1 || fail "could not stop the broker"
+cstart resend '{"engine":"conductor"}'; WF_S=$RUN_WF; IS=$RUN_EI
+wait_cstatus "$WF_S" '^COMPLETED$' 60 || fail "run $WF_S did not complete"
+wait_terminal "$IS" "$WF_S" || fail "no terminal event stored for $IS while the broker was down"
+EV_S=$(terminal_id "$IS"); SHA_S=$(body_sha "$EV_S")
+[ "$(pub_of "$EV_S")" = "null" ] || fail "event $EV_S was marked published while the broker was down"
+restart_api; sleep 12   # restart 1 with the broker still down; one sweep tries to send and cannot
+[ "$(pub_of "$EV_S")" = "null" ] || fail "event $EV_S marked published with the broker still down"
+docker compose -f "$BROKER_COMPOSE" start >/dev/null 2>&1 || fail "could not start the broker"
+wait_tcp localhost "$BROKER_PORT" 60 || fail "broker did not reopen :$BROKER_PORT"
+for _ in $(seq 1 45); do [ "$(pub_of "$EV_S")" != "null" ] && break; sleep 2; done
+[ "$(pub_of "$EV_S")" != "null" ] || fail "event $EV_S was not resent after the broker came back"
+twin_has "$EV_S" 30 || fail "the twin never recorded $EV_S"
+DUP0=$(tq "$WORK/twin_now.json" 'd["eventsDuplicate"]')
+# Resend 2 (H2-02): the hand-off happened but published_at was never written (the process died in between).
+psql_q "UPDATE governance_event SET published_at=NULL WHERE event_id='$EV_S'" >/dev/null
+restart_api
+for _ in $(seq 1 45); do [ "$(pub_of "$EV_S")" != "null" ] && break; sleep 2; done
+[ "$(pub_of "$EV_S")" != "null" ] || fail "event $EV_S was not resent after the second restart"
+[ "$(body_sha "$EV_S")" = "$SHA_S" ] || fail "event $EV_S body changed across the resends"
+[ "$(terminal_of "$IS")" = "1" ] && [ "$(terminal_id "$IS")" = "$EV_S" ] || fail "execution $IS no longer has exactly the terminal event $EV_S"
+DUP1=$DUP0
+for _ in $(seq 1 30); do twin_json "$WORK/twin_now.json"; DUP1=$(tq "$WORK/twin_now.json" 'd["eventsDuplicate"]'); [ "$DUP1" -gt "$DUP0" ] && break; sleep 2; done
+[ "$DUP1" -gt "$DUP0" ] || fail "the twin did not see the second delivery of $EV_S as a duplicate (duplicates $DUP0 -> $DUP1)"
+case_pass "event $EV_S: same id and body sha256 ${SHA_S:0:12} after 2 restarts and 2 resends; twin recorded it once, duplicates $DUP0 -> $DUP1"
+
+case_begin E07-H2-01-claim-fail "first store of the terminal event refused past the 30 s freeze grace; after a restart exactly 1 terminal event, 0 pending" trigger:event-claim
+OUT=$(psql_raw "CREATE OR REPLACE FUNCTION gate_event_claim_fault() RETURNS trigger LANGUAGE plpgsql AS \$f\$ BEGIN IF EXISTS (SELECT 1 FROM fault_inject WHERE phase='event-claim' AND block_id IN (NEW.execution_instance_id, '*')) THEN RAISE EXCEPTION 'injected fault: terminal event store refused for %', NEW.execution_instance_id; END IF; RETURN NEW; END \$f\$; DROP TRIGGER IF EXISTS gate_event_claim_fault ON governance_event; CREATE TRIGGER gate_event_claim_fault BEFORE INSERT ON governance_event FOR EACH ROW EXECUTE FUNCTION gate_event_claim_fault()") \
+  || fail "could not install the event-claim fault trigger: $OUT"
+psql_q "INSERT INTO fault_inject(block_id,phase) VALUES ('*','event-claim')" >/dev/null
+cstart claimfail '{"engine":"conductor"}'; WF_R=$RUN_WF; IR=$RUN_EI
+wait_cstatus "$WF_R" '^COMPLETED$' 60 || fail "run $WF_R did not complete"
+A0=""; for _ in $(seq 1 45); do A0=$(psql_q "SELECT attempts FROM event_pending WHERE execution_instance_id='$IR'"); [ -n "$A0" ] && [ "$A0" -ge 1 ] && break; curl -fsS "$API/api/runs/$WF_R" >/dev/null 2>&1 || true; sleep 2; done
+[ -n "$A0" ] && [ "$A0" -ge 1 ] || fail "execution $IR was not left pending creation with a failed attempt (attempts='$A0')"
+psql_q "SELECT last_error FROM event_pending WHERE execution_instance_id='$IR'" | grep -q "injectedfault" || fail "pending row of $IR does not carry the injected failure"
+sleep 40   # past the reconciler's 30 s freeze grace
+A1=$(psql_q "SELECT attempts FROM event_pending WHERE execution_instance_id='$IR'")
+FROZEN=$(psql_q "SELECT (now() - completed_at) > interval '30 seconds' FROM run_index WHERE run_id='$WF_R'")
+[ "$FROZEN" = "t" ] || fail "run $WF_R is not past the freeze grace (completed_at check: '$FROZEN')"
+[ "$A1" -gt "$A0" ] || fail "the sweep stopped retrying $IR once the run froze (attempts $A0 -> $A1)"
+[ "$(terminal_of "$IR")" = "0" ] || fail "a terminal event for $IR was stored while the store was refused"
+psql_q "DELETE FROM fault_inject WHERE phase='event-claim'" >/dev/null
+restart_api
+wait_terminal "$IR" "$WF_R" 45 || fail "no terminal event for $IR after the fault was cleared and the API restarted"
+backlog_zero 45 || fail "creation or publish backlog not empty after the restart"
+[ "$(terminal_of "$IR")" = "1" ] || fail "execution $IR has $(terminal_of "$IR") terminal events, expected 1"
+EV_R=$(terminal_id "$IR"); twin_has "$EV_R" 30 || fail "the twin never recorded $EV_R"
+psql_q "DROP TRIGGER IF EXISTS gate_event_claim_fault ON governance_event" >/dev/null
+case_pass "store refused on $A1 attempts across the freeze grace; after restart 1 terminal event $EV_R, 0 pending creation/publish, twin recorded it"
+
+# ---------------------------------------------------------------------------------------------------------------
+echo "[GATE] ===== E07: H2-01/H2-03 compound fault — A compensated + history query down, B re-run under duplicate requests ====="
+case_begin E07-H2-03-pending-not-none "A fails and compensates; its history query fails from the first read; A's terminal event stays pending (not NONE)" comp-query:A '{"engine":"conductor","failAtBlockId":"transform.map"}'
+CURSOR0=$(ledger_max)
+psql_q "INSERT INTO fault_inject(block_id,phase) VALUES ('*','comp-query')" >/dev/null   # before A starts: A's first read fails too
+cstart A '{"engine":"conductor","failAtBlockId":"transform.map"}'; WF=$RUN_WF; IA=$RUN_EI; GA=$RUN_GEN
+wait_cstatus "$WF" '^(FAILED|TERMINATED)$' 60 || fail "A ($WF) did not fail"
+"$PY" "$CHECK" conductor-run "$CSERVER/api" "$WF" > "$WORK/e07_a_conductor.json" || fail "could not read A from Conductor"
+COMP_OK=""
+for _ in $(seq 1 45); do
+  "$PY" "$CHECK" conductor-comp "$CSERVER/api" "$WF" comp-timeline-compensation > "$WORK/e07_a_comp.json" 2>/dev/null || true
+  COMP_OK=$(tq "$WORK/e07_a_comp.json" 'len(d["compensations"]) == 1 and d["compensations"][0]["status"] == "COMPLETED" and len(d["compensations"][0]["tasks"]) >= 1 and all(t["status"] == "COMPLETED" for t in d["compensations"][0]["tasks"])')
+  [ "$COMP_OK" = "True" ] && break; sleep 2
+done
+[ "$COMP_OK" = "True" ] || fail "Conductor did not record one completed compensation of A: $(cat "$WORK/e07_a_comp.json" 2>/dev/null)"
+# Only A's query fails from here on (B's reads must work).
+psql_q "BEGIN; DELETE FROM fault_inject WHERE phase='comp-query'; INSERT INTO fault_inject(block_id,phase) VALUES ('$IA','comp-query'); COMMIT" >/dev/null
+A_ROWS=$(psql_q "SELECT count(*) FROM comp_ledger WHERE execution_instance_id='$IA' AND compensated AND outcome='COMPENSATED'")
+A_ALL=$(psql_q "SELECT count(*) FROM comp_ledger WHERE execution_instance_id='$IA'")
+[ "$A_ROWS" -ge 1 ] || fail "comp_ledger holds no COMPENSATED row of A ($IA)"
+PA=""; for _ in $(seq 1 45); do PA=$(psql_q "SELECT attempts FROM event_pending WHERE execution_instance_id='$IA'"); [ -n "$PA" ] && [ "$PA" -ge 1 ] && break; sleep 2; done
+[ -n "$PA" ] && [ "$PA" -ge 1 ] || fail "A ($IA) is not pending creation with a failed attempt"
+psql_q "SELECT last_error FROM event_pending WHERE execution_instance_id='$IA'" | grep -q "compensationhistoryqueryfailed" || fail "A's pending row does not carry the injected query failure"
+[ "$(terminal_of "$IA")" = "0" ] || fail "A got a terminal event while its history query fails (NONE must not be decided)"
+case_pass "A=$IA generation $GA: Conductor FAILED, 1 compensation COMPLETED ($A_ROWS comp_ledger rows COMPENSATED); 1 pending creation, 0 terminal events"
+
+case_begin E07-H2-03-rerun-once "5 retry requests with one key (3 concurrent): one B issued, rerunWorkflow sent once; getWorkflow counted apart" "$WF" duplicate-key
+L0=$(( $(proxy_lines) + 1 ))
+KB=$(gkey B); PIDS=""
+for n in 1 2 3; do ( cretry "$WF" "$KB" "$WORK/e07_b_$n.json" > "$WORK/e07_b_$n.code" ) & PIDS="$PIDS $!"; done
+for p in $PIDS; do wait "$p" || true; done
+cretry "$WF" "$KB" "$WORK/e07_b_4.json" > "$WORK/e07_b_4.code"
+wait_cstatus "$WF" '^COMPLETED$' 90 || fail "B (re-run of $WF) did not complete"
+cretry "$WF" "$KB" "$WORK/e07_b_5.json" > "$WORK/e07_b_5.code"
+IB=$("$PY" - "$WORK" <<'PY'
+import json, os, sys
+ids, bad = set(), []
+for n in range(1, 6):
+    code = open(os.path.join(sys.argv[1], f"e07_b_{n}.code")).read().strip()
+    try:
+        body = json.load(open(os.path.join(sys.argv[1], f"e07_b_{n}.json"), encoding="utf-8"))
+    except ValueError:
+        body = {}
+    if code == "200" or (code == "409" and body.get("error") == "request-in-progress"):
+        ids.add(body.get("executionInstanceId"))
+    else:
+        bad.append(f"request {n}: {code} {body}")
+print(ids.pop() if len(ids) == 1 and not bad else "BAD " + repr(sorted(map(str, ids))) + " " + "; ".join(bad))
+PY
+)
+case "$IB" in BAD*) fail "duplicate requests did not all answer with one execution instance: $IB";; esac
+[ "$IB" != "$IA" ] || fail "B reuses A's execution instance id"
+"$PY" "$CHECK" proxy-count "$PROXY_LOG" "$WF" "$L0" > "$WORK/e07_proxy.json"
+RERUNS=$(tq "$WORK/e07_proxy.json" 'd["rerunWorkflow"]'); GETS=$(tq "$WORK/e07_proxy.json" 'd["getWorkflow"]')
+[ "$RERUNS" = "1" ] || fail "rerunWorkflow requests for $WF: $RERUNS, expected exactly 1"
+ISSUED=$(psql_q "SELECT count(*) FROM execution_instance WHERE origin='RERUN' AND previous_instance_id='$IA'")
+REQS=$(psql_q "SELECT count(*) FROM execution_request WHERE idempotency_key='$KB'")
+GB=$(psql_q "SELECT run_generation FROM execution_instance WHERE execution_instance_id='$IB'")
+[ "$ISSUED" = "1" ] && [ "$REQS" = "1" ] || fail "B issued $ISSUED time(s), request rows $REQS (expected 1 and 1)"
+[ -n "$GB" ] && [ "$GB" -gt "$GA" ] || fail "B's generation '$GB' is not above A's $GA"
+case_pass "rerunWorkflow 1, getWorkflow $GETS (separate count); one instance B=$IB generation $GB; answers $(cat "$WORK"/e07_b_[1-5].code | tr '\n' ' ')"
+
+case_begin E07-H2-03-instance-id "B's id equal in the stored request, the sent rerunWorkflow input, B's tasks and B's comp_ledger rows; differs from A; A keeps its own rows; business input unchanged" "$WF"
+STORED=$(psql_q "SELECT execution_instance_id FROM execution_request WHERE idempotency_key='$KB'")
+SENT=$(tq "$WORK/e07_proxy.json" 'd["rerunBodies"][0]["body"]["workflowInput"]["executionInstanceId"]')
+"$PY" "$CHECK" conductor-run "$CSERVER/api" "$WF" > "$WORK/e07_b_conductor.json" || fail "could not read B from Conductor"
+RECEIVED=$(tq "$WORK/e07_b_conductor.json" 'd["firstTask"]["input"]["_executionInstanceId"]')
+B_TASK_IDS=$(tq "$WORK/e07_b_conductor.json" 'sorted({t["executionInstanceId"] for t in d["tasks"] if t["executionInstanceId"]})')
+A_RECEIVED=$(tq "$WORK/e07_a_conductor.json" 'd["firstTask"]["input"]["_executionInstanceId"]')
+B_LEDGER=$(psql_q "SELECT coalesce(string_agg(DISTINCT execution_instance_id, ','),'') FROM comp_ledger WHERE workflow_id='$WF' AND execution_instance_id <> '$IA'")
+A_COMP_IDS=$(tq "$WORK/e07_a_comp.json" 'sorted({t["executionInstanceId"] for t in d["compensations"][0]["tasks"] if t["executionInstanceId"]})')
+[ "$STORED" = "$IB" ] || fail "stored request id $STORED != B $IB"
+[ "$SENT" = "$IB" ] || fail "rerunWorkflow carried executionInstanceId '$SENT', B is $IB"
+[ "$RECEIVED" = "$IB" ] || fail "B's first task received '$RECEIVED', B is $IB"
+[ "$B_TASK_IDS" = "[\"$IB\"]" ] || fail "B's tasks received ids $B_TASK_IDS"
+[ "$B_LEDGER" = "$IB" ] || fail "comp_ledger rows of $WF outside A carry '$B_LEDGER', expected B $IB"
+[ "$A_RECEIVED" = "$IA" ] || fail "A's first task received '$A_RECEIVED', A is $IA"
+[ "$A_COMP_IDS" = "[\"$IA\"]" ] || fail "A's compensation tasks carried ids $A_COMP_IDS"
+[ "$(psql_q "SELECT count(*) FROM comp_ledger WHERE execution_instance_id='$IA'")" = "$A_ALL" ] || fail "A's comp_ledger rows changed during B"
+[ "$(psql_q "SELECT count(*) FROM comp_ledger WHERE execution_instance_id='$IB' AND compensated")" = "0" ] || fail "B compensated something"
+[ "$(psql_q "SELECT execution_instance_id || ':' || run_generation FROM event_pending WHERE execution_instance_id='$IA'")" = "$IA:$GA" ] \
+  || fail "A's pending row no longer names A and its generation"
+INPUT_CHECK=$("$PY" - "$WORK/e07_a_conductor.json" "$WORK/e07_proxy.json" <<'PY'
+import json, sys
+a = json.load(open(sys.argv[1], encoding="utf-8"))["input"]
+sent = json.load(open(sys.argv[2], encoding="utf-8"))["rerunBodies"][0]["body"]["workflowInput"]
+business = lambda d: {k: v for k, v in d.items() if not k.startswith("_") and k != "executionInstanceId"}
+hooks = sorted(k for k in sent if k.startswith("_"))
+changed = sorted(k for k in set(business(a)) | set(business(sent)) if business(a).get(k) != business(sent).get(k))
+print("ok" if not hooks and not changed and any(k.startswith("_") for k in a) else f"hooks={hooks} changed={changed} a_hooks={sorted(k for k in a if k.startswith('_'))}")
+PY
+)
+[ "$INPUT_CHECK" = "ok" ] || fail "re-run input check: $INPUT_CHECK"
+case_pass "stored=sent=B tasks=B comp_ledger rows=$IB; A=$IA in A's tasks, compensation and pending row; business input unchanged, 0 test hooks left"
+
+case_begin E07-H2-01-ledger-vs-engine "restart the emitter and clear A's fault; from the cursor before A: A RECON_FAILED/COMPENSATED and B CONFIRMED/NONE, one each; engine terminal set = ledger; 0 pending" "$CURSOR0"
+twin_json "$WORK/twin_before_late_a.json"
+stop_api
+psql_q "DELETE FROM fault_inject WHERE phase='comp-query'" >/dev/null
+start_api
+backlog_zero 45 || fail "creation/publish backlog not empty after the restart: $(psql_q "SELECT string_agg(execution_instance_id || ':' || coalesce(last_error,'-'), ',') FROM event_pending")"
+h3_dump "$CURSOR0" 100 "$WORK/e07_h3_from_cursor0.json" || fail "H3 read from $CURSOR0 broke the paging rules: $(tq "$WORK/e07_h3_from_cursor0.json" 'd["problems"]')"
+"$PY" "$CHECK" conductor-comp "$CSERVER/api" "$WF" comp-timeline-compensation > "$WORK/e07_comp_final.json"
+LEDGER_CHECK=$("$PY" - "$WORK/e07_h3_from_cursor0.json" "$IA" "$IB" "$GA" "$GB" "$(tq "$WORK/e07_a_conductor.json" 'd["status"]')" "$(cstatus "$WF")" "$WORK/e07_comp_final.json" <<'PY'
+import json, sys
+h3, ia, ib, ga, gb, eng_a, eng_b, compf = sys.argv[1:9]
+evs = json.load(open(h3, encoding="utf-8"))["events"]
+comp = json.load(open(compf, encoding="utf-8"))["compensations"]
+term = [e for e in evs if e.get("type") in ("CONFIRMED", "RECON_FAILED")]
+other = [e for e in evs if e not in term]
+problems = []
+got = {(e.get("executionInstanceId"), e.get("type"), e.get("compOutcome"), e.get("runGeneration")) for e in term}
+want = {(ia, "RECON_FAILED", "COMPENSATED", int(ga)), (ib, "CONFIRMED", "NONE", int(gb))}
+if len(term) != 2 or got != want:
+    problems.append(f"terminal events after the cursor {sorted(map(str, got))} (n={len(term)}), expected {sorted(map(str, want))}")
+for e in other:
+    if e.get("type") != "RECONCILING" or e.get("executionInstanceId") not in (ia, ib):
+        problems.append(f"unexpected event {e.get('type')} of {e.get('executionInstanceId')}")
+engine = {ia: {"FAILED": "RECON_FAILED", "TERMINATED": "RECON_FAILED"}.get(eng_a), ib: {"COMPLETED": "CONFIRMED"}.get(eng_b)}
+ledger = {e["executionInstanceId"]: e["type"] for e in term}
+if engine != ledger:
+    problems.append(f"engine terminal set {engine} != ledger {ledger}")
+if len(comp) != 1:
+    problems.append(f"{len(comp)} compensation workflows for the run, expected 1 (A only)")
+pa = [e["position"] for e in term if e["executionInstanceId"] == ia]
+pb = [e["position"] for e in term if e["executionInstanceId"] == ib]
+late = bool(pa and pb and pa[0] > pb[0])
+print("ok late=%s" % late if not problems else "; ".join(problems))
+PY
+)
+case "$LEDGER_CHECK" in ok*) ;; *) fail "ledger vs engine: $LEDGER_CHECK";; esac
+[ "$LEDGER_CHECK" = "ok late=True" ] || fail "A's terminal event was not created after B's (the late-A condition was not produced): $LEDGER_CHECK"
+[ "$(psql_q "SELECT count(*) FROM comp_ledger WHERE execution_instance_id='$IA' AND compensated")" = "$A_ROWS" ] || fail "A's compensation rows changed"
+EV_A=$(terminal_id "$IA"); EV_B=$(terminal_id "$IB")
+case_pass "A $EV_A RECON_FAILED/COMPENSATED gen $GA stored after B $EV_B CONFIRMED/NONE gen $GB; engine {A:FAILED,B:COMPLETED} = ledger; 1 compensation workflow; 0 pending creation/publish"
+
+case_begin E07-T3-keeps-B "the twin keeps B's state when A's terminal event arrives late; A's event is recorded and ignored" "$EV_A" "$EV_B"
+twin_has "$EV_A" 30 || fail "the twin never recorded A's late event $EV_A"
+twin_at_end 30 || fail "the twin's cursor did not reach the ledger's last position"
+KEEP=$("$PY" - "$WORK/twin_now.json" "$WORK/twin_before_late_a.json" "$WORK/e07_h3_from_cursor0.json" "$IB" "$GB" "$EV_B" <<'PY'
+import json, sys
+now, before, h3, ib, gb, evb = sys.argv[1:7]
+now = json.load(open(now, encoding="utf-8")); before = json.load(open(before, encoding="utf-8"))
+keys = sorted({n["logicalKey"] for e in json.load(open(h3, encoding="utf-8"))["events"] if e["eventId"] == evb for n in e["nodes"]})
+out = []
+for k in keys:
+    a = now["keys"][k]["annotation"]
+    if (a.get("executionInstanceId"), a.get("state"), a.get("runGeneration")) != (ib, "CLEARED", int(gb)):
+        out.append(f"{k}: {a.get('state')}/{a.get('executionInstanceId')}/{a.get('runGeneration')}")
+    ign0 = before["keys"].get(k, {}).get("ignored", 0); ign1 = now["keys"][k]["ignored"]
+    if ign1 <= ign0:
+        out.append(f"{k}: ignored count {ign0} -> {ign1} (A's event was not judged older)")
+print("ok " + ",".join(keys) if keys and not out else "; ".join(out) or "no keys")
+PY
+)
+case "$KEEP" in ok*) ;; *) fail "twin after late A: $KEEP";; esac
+case_pass "keys ${KEEP#ok } show B CLEARED gen $GB; A's late event $EV_A recorded and ignored"
+
+# ---------------------------------------------------------------------------------------------------------------
+echo "[GATE] ===== E07: H2-04 delayed transaction on the stream's event counter (commit and rollback) ====="
+for MODE in commit rollback; do
+  case_begin "E07-H2-04-delayed-$MODE" "an event is held behind a 30 s counter lock ($MODE); no event appears at or below a position already read" "$MODE"
+  M0=$(ledger_max); END=$( [ "$MODE" = commit ] && echo COMMIT || echo ROLLBACK )
+  ( docker compose exec -T postgres psql -U hermod -d hermod -v ON_ERROR_STOP=1 \
+      -c "BEGIN; SELECT last_position FROM event_counter WHERE scope='line-1' FOR UPDATE; SELECT pg_sleep(30); $END;" ) \
+      >"$WORK/e07_hold_$MODE.log" 2>&1 &
+  HOLD=$!
+  sleep 3
+  cstart "hold-$MODE" '{"engine":"conductor"}'; WF_H=$RUN_WF; IH=$RUN_EI
+  wait_cstatus "$WF_H" '^COMPLETED$' 30 || fail "run $WF_H did not complete during the hold"
+  : > "$WORK/e07_polls_$MODE.jsonl"; HELD=0
+  for i in $(seq 1 40); do
+    kill -0 "$HOLD" 2>/dev/null && ALIVE=1 || ALIVE=0
+    [ "$ALIVE" = 1 ] && [ "$(terminal_of "$IH")" = "0" ] && HELD=1
+    curl -fsS -H "Authorization: Bearer $RECOVERY_TOKEN" "$API/api/governance/events?stream=line-1&after=$M0&limit=100" >> "$WORK/e07_polls_$MODE.jsonl" 2>/dev/null || true
+    echo >> "$WORK/e07_polls_$MODE.jsonl"
+    [ "$ALIVE" = 0 ] && [ "$(terminal_of "$IH")" = "1" ] && break
+    sleep 1
+  done
+  wait "$HOLD" || fail "the holding transaction failed: $(cat "$WORK/e07_hold_$MODE.log")"
+  [ "$HELD" = "1" ] || fail "the run's terminal event was never held behind the lock (the hold ended first)"
+  wait_terminal "$IH" "$WF_H" 30 || fail "no terminal event for $IH after the hold ended"
+  POLLS=$("$PY" - "$WORK/e07_polls_$MODE.jsonl" "$M0" <<'PY'
+import json, sys
+seen_max, seen, bad, n = int(sys.argv[2]), set(), [], 0
+for line in open(sys.argv[1], encoding="utf-8"):
+    if not line.strip():
+        continue
+    n += 1
+    pos = [e["position"] for e in json.loads(line)["events"]]
+    for p in pos:
+        if p not in seen and p <= seen_max:
+            bad.append(f"position {p} appeared after {seen_max} had been read")
+    seen |= set(pos); seen_max = max([seen_max] + pos)
+print("ok %d polls" % n if n and not bad else ("; ".join(bad) or "no polls"))
+PY
+)
+  case "$POLLS" in ok*) ;; *) fail "H2-04 $MODE: $POLLS";; esac
+  P_H=$(psql_q "SELECT position FROM governance_event WHERE execution_instance_id='$IH' AND terminal")
+  [ "$P_H" -gt "$M0" ] || fail "terminal event of $IH at position $P_H, not after $M0"
+  [ "$(psql_q "SELECT count(*) FROM governance_event WHERE scope='line-1'")" = "$(ledger_max)" ] || fail "positions of line-1 are no longer gapless"
+  backlog_zero 30 || fail "backlog not empty after the hold"
+  case_pass "event of $IH held while the lock was taken, stored at position $P_H after the $MODE; ${POLLS#ok } with no event behind a read position; positions gapless"
+done
+
+# ---------------------------------------------------------------------------------------------------------------
+echo "[GATE] ===== E07: H3-01 paging and H3-04 read-only ====="
+case_begin E07-H3-01-paging "pages of 2 and one page of 500 give the same events; no duplicate or gap; an empty page keeps the cursor" line-1
+h3_dump 0 2 "$WORK/h3_p2.json" || fail "limit=2 paging broke the rules: $(tq "$WORK/h3_p2.json" 'd["problems"]')"
+h3_dump 0 500 "$WORK/h3_p500.json" || fail "limit=500 read broke the rules: $(tq "$WORK/h3_p500.json" 'd["problems"]')"
+SAME=$(tq "$WORK/h3_p2.json" '[e["eventId"] for e in d["events"]]'); SAME5=$(tq "$WORK/h3_p500.json" '[e["eventId"] for e in d["events"]]')
+N_EV=$(tq "$WORK/h3_p500.json" 'len(d["events"])'); PAGES=$(tq "$WORK/h3_p2.json" 'd["pages"]')
+[ "$SAME" = "$SAME5" ] || fail "limit=2 pages and one limit=500 page returned different events"
+[ "$N_EV" -ge 3 ] && [ "$PAGES" -ge 2 ] || fail "too few events ($N_EV) or pages ($PAGES) to show paging"
+MAXP=$(ledger_max)
+EMPTY=$(curl -fsS -H "Authorization: Bearer $RECOVERY_TOKEN" "$API/api/governance/events?stream=line-1&after=$MAXP&limit=5")
+printf %s "$EMPTY" | grep -q '"events":\[\]' && printf %s "$EMPTY" | grep -q "\"nextPosition\":$MAXP," || fail "empty page did not keep the cursor at $MAXP: $EMPTY"
+case_pass "$N_EV events in $PAGES pages of 2 = one page of 500; empty page after $MAXP keeps nextPosition $MAXP"
+
+case_begin E07-H3-04-read-only "40 GETs of events and snapshot change no run, execution, command, row, event or engine request count" line-1
+counts() { psql_q "SELECT (SELECT count(*) FROM run_index) || ':' || (SELECT count(*) FROM execution_instance) || ':' || (SELECT count(*) FROM command_audit) || ':' || (SELECT count(*) FROM target_rows) || ':' || (SELECT count(*) FROM governance_event)"; }
+C0=$(counts); PL0=$(grep -c '"method": "POST"' "$PROXY_LOG" || true)
+for i in $(seq 1 20); do
+  curl -fsS -o /dev/null -H "Authorization: Bearer $RECOVERY_TOKEN" "$API/api/governance/events?stream=line-1&after=0&limit=50" || fail "H3 events GET failed"
+  curl -fsS -o /dev/null -H "Authorization: Bearer $RECOVERY_TOKEN" "$API/api/governance/snapshot?stream=line-1" || fail "H3 snapshot GET failed"
+done
+C1=$(counts); PL1=$(grep -c '"method": "POST"' "$PROXY_LOG" || true)
+[ "$C0" = "$C1" ] && [ "$PL0" = "$PL1" ] || fail "H3 GETs changed counts: $C0 -> $C1, engine POSTs $PL0 -> $PL1"
+case_pass "runs:executions:commands:rows:events $C0 unchanged; engine POSTs $PL0 unchanged"
+
+# ---------------------------------------------------------------------------------------------------------------
+echo "[GATE] ===== E08: resume keeps the instance, full re-run issues a new one, missing/stale id stops the re-run ====="
+case_begin E08-resume-keeps-id "Temporal retry of a PARKED node keeps the execution id and generation; a repeated key resumes nothing more" temporal interactive
+psql_q "INSERT INTO fault_inject(block_id) VALUES ('transform.map') ON CONFLICT DO NOTHING" >/dev/null
+RUN_T="e08-resume-$SFX"; KT=$(gkey resume-start)
+C=$(crun "$KT" "{\"runId\":\"$RUN_T\",\"interactive\":true}" "$WORK/e08_t.json")
+[ "$C" = "200" ] || fail "Temporal start expected 200, got $C: $(cat "$WORK/e08_t.json")"
+IT=$(tq "$WORK/e08_t.json" 'd["executionInstanceId"]'); GT=$(tq "$WORK/e08_t.json" 'd["runGeneration"]')
+wait_node "$RUN_T" sink PARKED 45 || fail "sink of $RUN_T never PARKED"
+psql_q "DELETE FROM fault_inject WHERE block_id='transform.map'" >/dev/null
+KR=$(gkey resume)
+C1=$(cretry "$RUN_T" "$KR" "$WORK/e08_r1.json" sink); C2=$(cretry "$RUN_T" "$KR" "$WORK/e08_r2.json" sink)
+[ "$C1" = "200" ] && [ "$C2" = "200" ] || fail "resume answers $C1/$C2: $(cat "$WORK/e08_r1.json") $(cat "$WORK/e08_r2.json")"
+for f in e08_r1 e08_r2; do
+  [ "$(tq "$WORK/$f.json" 'd["executionInstanceId"]')" = "$IT" ] && [ "$(tq "$WORK/$f.json" 'd.get("runGeneration")')" = "$GT" ] \
+    || fail "resume $f answered $(cat "$WORK/$f.json"), expected instance $IT generation $GT"
+done
+curl -fsS "$API/api/runs/$RUN_T?wait=true" | grep -q '"completed":true' || fail "$RUN_T did not complete after the resume"
+[ "$(psql_q "SELECT count(*) FROM execution_instance WHERE run_id='$RUN_T'")" = "1" ] || fail "the resume issued another execution instance"
+[ "$(psql_q "SELECT count(*) FROM execution_request WHERE idempotency_key='$KR'")" = "1" ] || fail "the repeated key was stored twice"
+wait_terminal "$IT" "$RUN_T" 30 || fail "no terminal event for $IT"
+[ "$(psql_q "SELECT event_type || ':' || run_generation FROM governance_event WHERE execution_instance_id='$IT' AND terminal")" = "CONFIRMED:$GT" ] \
+  || fail "the resumed run's terminal event does not carry generation $GT"
+case_pass "$RUN_T kept instance $IT generation $GT through PARKED -> retry (key sent twice) -> CONFIRMED"
+
+case_begin E08-rerun-new-id "a full re-run under the same runId gets a new execution id and a larger generation" "$WF"
+[ "$IB" != "$IA" ] && [ "$GB" -gt "$GA" ] && [ "$(psql_q "SELECT count(DISTINCT execution_instance_id) FROM execution_instance WHERE run_id='$WF' AND state <> 'REFUSED'")" = "2" ] \
+  || fail "run $WF: A $IA/$GA, B $IB/$GB"
+case_pass "run $WF: A $IA gen $GA -> B $IB gen $GB"
+
+cstart X '{"engine":"conductor","failAtBlockId":"transform.map"}'; WF_X=$RUN_WF; IX=$RUN_EI
+wait_cstatus "$WF_X" '^(FAILED|TERMINATED)$' 60 || fail "X ($WF_X) did not fail"
+wait_terminal "$IX" "$WF_X" 45 || fail "no terminal event for X ($IX)"
+backlog_zero 45 || fail "backlog not empty before the refused re-runs"
+for MODE in missing stale; do
+  case "$MODE" in missing) WHY="missing executionInstanceId";; stale) WHY="reuse the earlier execution's id";; esac
+  case_begin "E08-$MODE-id" "rerunWorkflow 0 and refusal '$WHY' recorded; no side effects" "$WF_X" "rerun-id:$MODE"
+  psql_q "INSERT INTO fault_inject(block_id,phase) VALUES ('$MODE','rerun-id')" >/dev/null
+  L=$(( $(proxy_lines) + 1 ))
+  S0="$(cstatus "$WF_X"):$(psql_q "SELECT count(*) FROM comp_ledger WHERE workflow_id='$WF_X'"):$(psql_q "SELECT count(*) FROM governance_event"):$(psql_q "SELECT execution_instance_id FROM run_index WHERE run_id='$WF_X'")"
+  K=$(gkey "$MODE"); C=$(cretry "$WF_X" "$K" "$WORK/e08_$MODE.json")
+  [ "$C" = "409" ] && [ "$(tq "$WORK/e08_$MODE.json" 'd["error"]')" = "rerun-refused" ] || fail "expected 409 rerun-refused, got $C: $(cat "$WORK/e08_$MODE.json")"
+  tq "$WORK/e08_$MODE.json" 'd["reason"]' | grep -qF "$WHY" || fail "refusal reason '$(tq "$WORK/e08_$MODE.json" 'd["reason"]')' does not name '$WHY'"
+  "$PY" "$CHECK" proxy-count "$PROXY_LOG" "$WF_X" "$L" > "$WORK/e08_${MODE}_proxy.json"
+  RR=$(tq "$WORK/e08_${MODE}_proxy.json" 'd["rerunWorkflow"]'); GG=$(tq "$WORK/e08_${MODE}_proxy.json" 'd["getWorkflow"]')
+  [ "$RR" = "0" ] || fail "$RR rerunWorkflow request(s) sent although the id was $MODE"
+  [ "$GG" -ge 1 ] || fail "no getWorkflow read was counted; the refusal did not happen at the send step"
+  REF=$(psql_raw "SELECT state || '|' || coalesce(refusal,'') FROM execution_instance WHERE execution_instance_id=(SELECT execution_instance_id FROM execution_request WHERE idempotency_key='$K')")
+  case "$REF" in REFUSED\|*"$WHY"*) ;; *) fail "the refused instance is recorded as '$REF'";; esac
+  sleep 3
+  S1="$(cstatus "$WF_X"):$(psql_q "SELECT count(*) FROM comp_ledger WHERE workflow_id='$WF_X'"):$(psql_q "SELECT count(*) FROM governance_event"):$(psql_q "SELECT execution_instance_id FROM run_index WHERE run_id='$WF_X'")"
+  [ "$S0" = "$S1" ] || fail "side effects of the refused re-run: $S0 -> $S1"
+  psql_q "DELETE FROM fault_inject WHERE phase='rerun-id'" >/dev/null
+  case_pass "409 rerun-refused '$(tq "$WORK/e08_$MODE.json" 'd["reason"]' | cut -c1-80)'; rerunWorkflow 0, getWorkflow $GG; instance REFUSED; status:comp rows:events:current $S0 unchanged"
+done
+case_begin E08-rerun-count-control "with the hooks off, the same counter sees exactly 1 rerunWorkflow for one retry" "$WF_X"
+L=$(( $(proxy_lines) + 1 )); K=$(gkey control); C=$(cretry "$WF_X" "$K" "$WORK/e08_control.json")
+[ "$C" = "200" ] || fail "control retry expected 200, got $C: $(cat "$WORK/e08_control.json")"
+IX2=$(tq "$WORK/e08_control.json" 'd["executionInstanceId"]')
+wait_cstatus "$WF_X" '^COMPLETED$' 90 || fail "control re-run of $WF_X did not complete"
+"$PY" "$CHECK" proxy-count "$PROXY_LOG" "$WF_X" "$L" > "$WORK/e08_control_proxy.json"
+[ "$(tq "$WORK/e08_control_proxy.json" 'd["rerunWorkflow"]')" = "1" ] || fail "control: rerunWorkflow count $(tq "$WORK/e08_control_proxy.json" 'd["rerunWorkflow"]'), expected 1"
+[ "$(tq "$WORK/e08_control_proxy.json" 'd["rerunBodies"][0]["body"]["workflowInput"]["executionInstanceId"]')" = "$IX2" ] || fail "control re-run carried another id"
+wait_terminal "$IX2" "$WF_X" 45 || fail "no terminal event for the control re-run $IX2"
+backlog_zero 45 || fail "backlog not empty after the control re-run"
+case_pass "rerunWorkflow 1 carrying $IX2 (the counter counts; the 0 above is not an artefact)"
+
+case_begin E08-old-generation-ignored "the twin ignores the older execution's late terminal event (T2-05, H2-05 reversed completion order)" "$EV_A"
+twin_json "$WORK/twin_now.json"
+[ "$(tq "$WORK/twin_now.json" "d['events']['$EV_A']['position'] > d['events']['$EV_B']['position']")" = "True" ] || fail "A's event is not after B's in the twin's record"
+case_pass "A (gen $GA) arrived after B (gen $GB) and did not replace B (see E07-T3-keeps-B)"
+
+# ---------------------------------------------------------------------------------------------------------------
+echo "[GATE] ===== E07: consistency, negative controls, replay from position 0, reconnect ====="
+case_begin E07-consistency "twin vs ledger: 0 partial applies, 0 mixing, 0 unprocessed, every key at the newest execution" line-1
+twin_at_end 30 || fail "the twin's cursor did not reach the ledger's last position $(ledger_max)"
+h3_dump 0 500 "$WORK/ledger.json" || fail "ledger read broke the paging rules"
+cp "$WORK/twin_now.json" "$WORK/twin_live.json"
+"$PY" "$CHECK" consistency "$WORK/twin_live.json" "$WORK/ledger.json" > "$REPORT/event-diff.json" \
+  || fail "twin vs ledger: $(cat "$REPORT/event-diff.json")"
+case_pass "$(tq "$REPORT/event-diff.json" '"%d ledger events, %d twin events: partial %d, mixing %d, unprocessed %d, key mismatch %d" % (d["ledgerEvents"], d["twinEvents"], d["partial"], d["mixing"], d["unprocessed"], d["keyMismatch"])')"
+
+case_begin E07-negative-controls "the checker fails each altered copy for its own reason (partial, mixing, unprocessed)" line-1
+"$PY" "$CHECK" negative-controls "$WORK/twin_live.json" "$WORK/ledger.json" > "$REPORT/negative-controls.json" \
+  || fail "a negative control did not fail as intended: $(cat "$REPORT/negative-controls.json")"
+case_pass "$(tq "$REPORT/negative-controls.json" '"; ".join("%s: %s" % (c["control"], (c["result"].get("details") or ["clean"])[0][:70]) for c in d if isinstance(c["result"], dict))')"
+
+case_begin E07-T3-replay "a new twin started without a broker on an empty state file recovers from position 0 to the live twin's state" line-1
+kill_jvms_by "ResequenceTwinControlApplication" || true
+docker compose -f "$BROKER_COMPOSE" stop >/dev/null 2>&1 || fail "could not stop the broker"
+TWIN_STATE="$(native_path "$(pwd)/$RECOVERY_DIR/twin-state-replay-$(date +%s).db")"
+TWIN_MARK=$(( $(wc -l < "$TWIN_LOG") + 1 ))
+echo "----- gate: twin restart without a broker, empty state $(date -u +%H:%M:%S) -----" >> "$TWIN_LOG"
+start_twin
+twin_at_end 60 || fail "the replayed twin did not reach the ledger's last position $(ledger_max)"
+twin_json "$WORK/twin_replay.json"
+"$PY" "$CHECK" consistency "$WORK/twin_replay.json" "$WORK/ledger.json" > "$WORK/replay-diff.json" || fail "replayed twin vs ledger: $(cat "$WORK/replay-diff.json")"
+SAME_STATE=$("$PY" - "$WORK/twin_live.json" "$WORK/twin_replay.json" <<'PY'
+import json, sys
+live, rep = (json.load(open(p, encoding="utf-8")) for p in sys.argv[1:3])
+f = lambda a: (a.get("state"), a.get("executionInstanceId"), a.get("runGeneration"), a.get("eventId"))
+diff = [k for k in sorted(set(live["keys"]) | set(rep["keys"]))
+        if f(live["keys"].get(k, {}).get("annotation", {})) != f(rep["keys"].get(k, {}).get("annotation", {}))]
+diff += ["cursor"] if live["cursor"] != rep["cursor"] else []
+diff += ["events"] if set(live["events"]) != set(rep["events"]) else []
+print("ok %d keys" % len(live["keys"]) if live["keys"] and not diff else "differ: " + ",".join(diff))
+PY
+)
+case "$SAME_STATE" in ok*) ;; *) fail "replayed twin differs from the live twin: $SAME_STATE";; esac
+case_pass "replayed from 0 without a broker: ${SAME_STATE#ok } and cursor $(tq "$WORK/twin_replay.json" 'd["cursor"]') equal to the live twin; consistency 0/0/0"
+
+# The twin's log after $TWIN_MARK matches a pattern. Through a file: under pipefail, `tail | grep -q` fails when
+# grep exits at the first match and tail is still writing (SIGPIPE).
+twin_log_since() { tail -n +"$TWIN_MARK" "$TWIN_LOG" > "$WORK/twin_since.log"; grep -aq "$@" "$WORK/twin_since.log"; }
+case_begin E07-T3-03-reconnect "the twin retries its first connection, subscribes once the broker is up, and applies a new event from MQTT once" broker-start
+twin_log_since -E "hermod governance subscriber (cannot reach|connect to .* failed)" \
+  || fail "the twin logged no failed first connection while the broker was down"
+docker compose -f "$BROKER_COMPOSE" start >/dev/null 2>&1 || fail "could not start the broker"
+wait_tcp localhost "$BROKER_PORT" 60 || fail "broker did not reopen :$BROKER_PORT"
+for _ in $(seq 1 45); do twin_log_since "hermod NBIRTH received" && break; sleep 2; done
+twin_log_since "hermod governance subscriber connected" || fail "the twin did not connect after the broker came up"
+twin_log_since "hermod NBIRTH received" || fail "the twin saw no NBIRTH after the broker came up"
+cstart Y '{"engine":"conductor"}'; WF_Y=$RUN_WF; IY=$RUN_EI
+wait_cstatus "$WF_Y" '^COMPLETED$' 60 || fail "Y ($WF_Y) did not complete"
+wait_terminal "$IY" "$WF_Y" 45 || fail "no terminal event for Y"
+EV_Y=$(terminal_id "$IY")
+for _ in $(seq 1 30); do twin_log_since "hermod NDATA received: type=CONFIRMED .*runId=$WF_Y" && break; sleep 2; done
+twin_log_since "hermod NDATA received: type=CONFIRMED .*runId=$WF_Y" || fail "the twin did not receive Y's event over MQTT"
+twin_has "$EV_Y" 30 || fail "the twin did not record Y's event $EV_Y"
+twin_at_end 30 || fail "the twin's cursor did not reach the ledger's last position after Y"
+case_pass "first connection retried, connected and NBIRTH seen after the broker start; Y's event $EV_Y received over MQTT and recorded once"
+
+# ---------------------------------------------------------------------------------------------------------------
+echo "[GATE] ===== E08: conflicting terminal events for one execution, both orders (T2-04, H2-05) ====="
+# Hermod never stores two terminal events for one execution (R01 D6, unique constraint), so the second outcome is
+# written into the ledger as a legacy row: the same generation and executionInstanceId in the body, a distinct ledger
+# instance key, the next position. Hermod sends it like any unsent row and serves it from H3.
+inject_conflict() {  # $1=real terminal event id $2=injected type $3=compOutcome -> prints the injected event id
+  local nid; nid=$("$PY" -c 'import uuid; print(uuid.uuid4())')
+  psql_raw "WITH c AS (UPDATE event_counter SET last_position = last_position + 1 WHERE scope='line-1' RETURNING last_position)
+    INSERT INTO governance_event(event_id, scope, position, execution_instance_id, run_id, run_generation, event_type, terminal,
+      event_sequence, occurred_at, schema_version, event_json)
+    SELECT '$nid', e.scope, c.last_position, 'legacy-conflict:' || e.execution_instance_id, e.run_id, e.run_generation, '$2', true,
+      2, e.occurred_at, e.schema_version,
+      jsonb_set(jsonb_set(jsonb_set(jsonb_set(e.event_json::jsonb, '{type}', '\"$2\"'), '{eventId}', '\"$nid\"'),
+        '{position}', to_jsonb(c.last_position)), '{compOutcome}', '\"$3\"')::text
+    FROM governance_event e, c WHERE e.event_id = '$1'" >/dev/null || return 1
+  echo "$nid"
+}
+conflict_case() {  # $1=caseId $2=label $3=run body $4=real type $5=first-observed state $6=injected type $7=its compOutcome
+  case_begin "$1" "first observed $5 kept, 1 conflict holding both events, CONFLICT after the ledger check, no resolution" "$3" "$6"
+  cstart "$2" "$3"; local wf=$RUN_WF ie=$RUN_EI
+  wait_cstatus "$wf" '^(COMPLETED|FAILED|TERMINATED)$' 60 || fail "$2 ($wf) did not end"
+  wait_terminal "$ie" "$wf" 45 || fail "no terminal event for $2"
+  local ev; ev=$(terminal_id "$ie")
+  [ "$(psql_q "SELECT event_type FROM governance_event WHERE event_id='$ev'")" = "$4" ] || fail "$2 ended $(psql_q "SELECT event_type FROM governance_event WHERE event_id='$ev'"), expected $4"
+  twin_has "$ev" 30 || fail "the twin did not record $ev"
+  local nid; nid=$(inject_conflict "$ev" "$6" "$7") || fail "could not write the conflicting legacy row"
+  local r=""
+  for _ in $(seq 1 45); do
+    twin_json "$WORK/twin_now.json"
+    r=$("$PY" - "$WORK/twin_now.json" "$ev" "$nid" "$5" "$ie" <<'PY'
+import json, sys
+t, ev, nid, first, ie = sys.argv[1:6]
+t = json.load(open(t, encoding="utf-8"))
+keys = sorted(t["events"].get(ev, {}).get("keys") or [])
+bad = []
+for k in keys:
+    a = t["keys"][k]["annotation"]; c = a.get("conflict") or {}
+    ids = sorted(e.get("eventId") for e in c.get("events") or [])
+    got = (a.get("state"), a.get("executionInstanceId"), c.get("firstObserved"), c.get("ledgerChecked"), c.get("resolution"), ids)
+    want = ("CONFLICT", ie, first, True, None, sorted([ev, nid]))
+    if got != want or t["keys"][k]["conflicts"] < 1 or a.get("holdReconciliation") is False:
+        bad.append(f"{k}: {got}")
+print(("ok " + ",".join(keys)) if keys and not bad and nid in t["events"] else ("; ".join(bad) or "no keys / injected event not recorded"))
+PY
+)
+    case "$r" in ok*) break;; esac; sleep 2
+  done
+  case "$r" in ok*) ;; *) fail "$1: $r";; esac
+  case_pass "execution $ie: real $4 $ev then injected $6 $nid -> keys ${r#ok } CONFLICT (first observed $5, ledger-checked, unresolved, both events kept)"
+}
+conflict_case E08-conflict-confirmed-first Z1 '{"engine":"conductor"}' CONFIRMED CLEARED RECON_FAILED COMPENSATED
+conflict_case E08-conflict-failed-first Z2 '{"engine":"conductor","failAtBlockId":"transform.map"}' RECON_FAILED RECONCILING_FAILED CONFIRMED NONE
+case_begin E08-conflict-consistent "both orders end in the same judgement (CONFLICT, held, both events) and the twin offers no proposal for a held key" both
+PROPS=$(curl -fsS "$DRIFT" | "$PY" -c 'import json, sys; d = json.load(sys.stdin); print(sum(1 for p in d.get("reconciliationProposals") or [] if "recipe." in json.dumps(p)))')
+[ "$PROPS" = "0" ] || fail "the twin offers $PROPS reconciliation proposal(s) for held recipe keys"
+case_pass "confirmed-first and failed-first both CONFLICT, ledger-checked and unresolved; 0 proposals for held keys"
+
+case_begin E08-H2-06-legacy "legacy emitted_event rows (without and with a body) are never sent or retried; the legacy Sparkplug consumer parses every NDATA" legacy
+G0=$(psql_q "SELECT count(*) FROM governance_event"); P0=$(psql_q "SELECT count(*) FROM event_pending")
+psql_raw "INSERT INTO emitted_event(run_id, event_type, emitted_at) VALUES ('legacy-nobody-$SFX', 'CONFIRMED', 1);
+  INSERT INTO emitted_event(run_id, event_type, emitted_at, event_json) VALUES ('legacy-body-$SFX', 'RECON_FAILED', 1, '{\"type\":\"RECON_FAILED\",\"runId\":\"legacy-body-$SFX\"}')" >/dev/null \
+  || fail "could not write the legacy rows"
+sleep 25   # two reconciler sweeps
+[ "$(psql_q "SELECT count(*) FROM governance_event")" = "$G0" ] && [ "$(psql_q "SELECT count(*) FROM event_pending")" = "$P0" ] || fail "legacy rows produced ledger or pending rows"
+[ "$(psql_q "SELECT count(*) FROM emitted_event WHERE run_id LIKE 'legacy-%-$SFX' AND published_at IS NOT NULL")" = "0" ] || fail "a legacy row was sent"
+! grep -q "legacy-[a-z]*-$SFX" "$API_LOG" "$TWIN_LOG" || fail "a legacy row reached the API log or the twin"
+ND_ALL=$(grep -c '^NDATA ' "$CAP" || true); ND_OK=$(grep -cE '^NDATA (RECONCILING|CONFIRMED|RECON_FAILED)' "$CAP" || true)
+[ "$ND_ALL" -ge 1 ] && [ "$ND_ALL" = "$ND_OK" ] || fail "the legacy Sparkplug consumer parsed $ND_OK of $ND_ALL NDATA messages"
+case_pass "0 sends, 0 retries, 0 ledger rows for 2 legacy rows; legacy consumer (Governance/LastEventType) parsed $ND_OK/$ND_ALL NDATA"
 
 echo ""
+write_summary PASS
+"$PY" -c 'import json, sys; s = json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if s["counts"]["FAIL"] == 0 and s["counts"]["BLOCKED"] == 0 else 1)' "$REPORT/summary.json" \
+  || { echo "[GATE] FAIL: the summary has cases that did not pass"; exit 1; }
 echo "[GATE] PASS run-outbound-emit-gate.sh"
 exit 0

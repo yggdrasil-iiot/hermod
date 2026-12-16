@@ -107,11 +107,19 @@ class CompLedger(private val conn: () -> Connection) {
     }
 
     /** Test-only: is a compensate-phase fault armed for this block? Missing fault_inject table -> false. */
-    fun isCompensateFaultArmed(blockId: String): Boolean =
+    fun isCompensateFaultArmed(blockId: String): Boolean = isFaultArmed(blockId, "compensate")
+
+    /**
+     * Test-only: is a fault armed for [key] in [phase]? Missing fault_inject table -> false. The fault_inject table
+     * keeps the column name block_id; phases other than forward/compensate key it by what the phase names (for
+     * example an execution instance id).
+     */
+    fun isFaultArmed(key: String, phase: String): Boolean =
         runCatching {
             conn().use { c ->
-                c.prepareStatement("SELECT 1 FROM fault_inject WHERE block_id = ? AND phase = 'compensate'").use { ps ->
-                    ps.setString(1, blockId)
+                c.prepareStatement("SELECT 1 FROM fault_inject WHERE block_id = ? AND phase = ?").use { ps ->
+                    ps.setString(1, key)
+                    ps.setString(2, phase)
                     ps.executeQuery().use { rs -> rs.next() }
                 }
             }

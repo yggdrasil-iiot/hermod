@@ -4,6 +4,7 @@ import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken
 import org.eclipse.paho.client.mqttv3.MqttAsyncClient
 import org.eclipse.paho.client.mqttv3.MqttCallbackExtended
 import org.eclipse.paho.client.mqttv3.MqttConnectOptions
+import org.eclipse.paho.client.mqttv3.MqttException
 import org.eclipse.paho.client.mqttv3.MqttMessage
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
 
@@ -29,9 +30,19 @@ interface EdgeNodeTransport : AutoCloseable {
  * starving every NDATA publish. `MqttAsyncClient.publish` returns immediately (true fire-and-forget), which
  * is also the non-blocking, fail-open property the emit surface requires. connect/subscribe are awaited on
  * the (main) caller thread so the session is ready before the first birth.
+ *
+ * Paho reconnects automatically only after a first successful connect. When the broker is unreachable at start,
+ * [connectWithWill] does not throw: it keeps trying every [firstConnectRetryMs] on a daemon thread, so a process
+ * started during a broker outage still comes up, stores its events unsent, and births once the broker is back.
  */
-class PahoEdgeNodeTransport(brokerUrl: String, clientId: String) : EdgeNodeTransport {
+class PahoEdgeNodeTransport(
+    brokerUrl: String,
+    clientId: String,
+    private val firstConnectRetryMs: Long = 2_000,
+) : EdgeNodeTransport {
+    private val log = org.slf4j.LoggerFactory.getLogger(PahoEdgeNodeTransport::class.java)
     private val client = MqttAsyncClient(brokerUrl, clientId, MemoryPersistence())
+    @Volatile private var closed = false
     private var onConnectedCb: (Boolean) -> Unit = {}
     private val subs = mutableListOf<Pair<String, (ByteArray) -> Unit>>()
     @Volatile private var willTopic: String = ""
@@ -50,11 +61,27 @@ class PahoEdgeNodeTransport(brokerUrl: String, clientId: String) : EdgeNodeTrans
             override fun messageArrived(topic: String, message: MqttMessage) {}
             override fun deliveryComplete(token: IMqttDeliveryToken?) {}
         })
-        client.connect(MqttConnectOptions().apply {
+        val options = MqttConnectOptions().apply {
             isCleanSession = true
             isAutomaticReconnect = true
             setWill(willTopic, willPayload, 0, false)   // Sparkplug B: NDEATH at QoS 0
-        }).waitForCompletion()
+        }
+        try {
+            client.connect(options).waitForCompletion()
+        } catch (e: MqttException) {
+            log.warn("emit broker unreachable at start ({}); retrying every {} ms", e.toString(), firstConnectRetryMs)
+            Thread({ retryFirstConnect(options) }, "hermod-emit-first-connect").apply { isDaemon = true }.start()
+        }
+    }
+
+    // Until the first connect succeeds; connectComplete (reconnect=false) then subscribes and births as usual.
+    private fun retryFirstConnect(options: MqttConnectOptions) {
+        while (!closed && !client.isConnected) {
+            try { Thread.sleep(firstConnectRetryMs) } catch (_: InterruptedException) { return }
+            if (closed) return
+            try { client.connect(options).waitForCompletion(); return }
+            catch (e: MqttException) { log.debug("emit first connect retry failed: {}", e.toString()) }
+        }
     }
 
     override fun publish(topic: String, payload: ByteArray) {
@@ -72,6 +99,7 @@ class PahoEdgeNodeTransport(brokerUrl: String, clientId: String) : EdgeNodeTrans
     }
     override fun onConnected(handler: (Boolean) -> Unit) { onConnectedCb = handler }
     override fun close() {
+        closed = true
         try { if (client.isConnected) client.disconnect().waitForCompletion(2000) } catch (_: Exception) {}
         try { client.close() } catch (_: Exception) {}
     }

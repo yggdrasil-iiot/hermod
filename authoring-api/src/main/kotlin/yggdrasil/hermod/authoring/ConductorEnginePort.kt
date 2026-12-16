@@ -27,6 +27,8 @@ class ConductorEnginePort(
     private val store: WorkflowStore,
     private val registry: Registry,
     private val ledger: CompLedger,
+    // Test-only fault hooks (fault_inject rows), honoured only when HERMOD_FAULT_INJECT is set, as for the workers.
+    private val faultInject: Boolean = System.getenv("HERMOD_FAULT_INJECT") != null,
 ) : EnginePort {
     private val starter = ConductorStarter(client)
     private val deployer = ConductorDeployer(client)
@@ -88,8 +90,14 @@ class ConductorEnginePort(
     override fun queryCompensationTimeline(workflowId: String, executionInstanceId: String): List<CompensationEvent> =
         timelineOf(if (executionInstanceId.startsWith("legacy:")) CompLedger.legacyInstanceId(workflowId) else executionInstanceId)
 
-    private fun timelineOf(instance: String) = ledger.readTimeline(instance).map {
-        CompensationEvent(it.index, it.nodeId, it.blockId, it.version, it.outcome, it.atMillis)
+    private fun timelineOf(instance: String): List<CompensationEvent> {
+        // Test-only (H2-01/H2-03 compound test): a 'comp-query' fault keyed by the execution instance id, or by '*'
+        // for every execution, makes the compensation history query fail as a database outage would.
+        if (faultInject && (ledger.isFaultArmed(instance, FAULT_COMP_QUERY) || ledger.isFaultArmed("*", FAULT_COMP_QUERY)))
+            throw IllegalStateException("injected fault: compensation history query failed for $instance")
+        return ledger.readTimeline(instance).map {
+            CompensationEvent(it.index, it.nodeId, it.blockId, it.version, it.outcome, it.atMillis)
+        }
     }
 
     // Conductor retry is a whole-run re-run (no PARKED node), which R01 D4 makes a new execution.
@@ -102,7 +110,15 @@ class ConductorEnginePort(
     // The re-run reuses the SAME workflowId. Its rows go under the new execution id, so the earlier execution's
     // compensation rows stay as they are (no clearForWorkflow, R01 D10).
     override fun rerun(workflowId: String, executionInstanceId: String) {
-        try { starter.rerunFromStart(workflowId, executionInstanceId) }
+        // Test-only (H2-03): a 'rerun-id' fault replaces the id right before the re-run is built, so the gate can show
+        // that a missing id or the earlier execution's id stops rerunWorkflow from being sent.
+        val id = when {
+            !faultInject -> executionInstanceId
+            ledger.isFaultArmed("missing", FAULT_RERUN_ID) -> ""
+            ledger.isFaultArmed("stale", FAULT_RERUN_ID) -> starter.executionInstanceOf(workflowId) ?: executionInstanceId
+            else -> executionInstanceId
+        }
+        try { starter.rerunFromStart(workflowId, id) }
         catch (e: yggdrasil.hermod.conductor.RerunRefused) { throw yggdrasil.hermod.runtime.RetryRefused(e.message ?: "re-run refused") }
     }
 
@@ -117,5 +133,12 @@ class ConductorEnginePort(
 
     private fun parse(nameAtVersion: String): Pair<String, String> {
         val i = nameAtVersion.lastIndexOf('@'); return nameAtVersion.substring(0, i) to nameAtVersion.substring(i + 1)
+    }
+
+    companion object {
+        /** fault_inject phase: the compensation history query of the keyed execution instance (or '*') fails. */
+        const val FAULT_COMP_QUERY = "comp-query"
+        /** fault_inject phase: key 'missing' sends an empty id, key 'stale' the run's earlier id, into the re-run. */
+        const val FAULT_RERUN_ID = "rerun-id"
     }
 }
