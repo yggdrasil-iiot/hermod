@@ -15,6 +15,7 @@ on:
   pull_request:
     paths:
       - scripts/run-outbound-emit-gate.sh
+      - scripts/run-add-block-gate.sh
       - scripts/lib/**
       - scripts/compose/broker.yml
       - authoring-api/src/main/kotlin/yggdrasil/hermod/authoring/ConductorEnginePort.kt
@@ -80,6 +81,10 @@ jobs:
 
       - name: Build the twin once (the gate starts it with mvn spring-boot:run)
         run: mvn -B -ntp -q -f twin/control/pom.xml -DskipTests compile
+
+      - name: Publish the example plugin (the worker binds demo-with-greet)
+        working-directory: hermod
+        run: bash scripts/run-add-block-gate.sh
 
       - name: Outbound-emit gate
         working-directory: hermod
