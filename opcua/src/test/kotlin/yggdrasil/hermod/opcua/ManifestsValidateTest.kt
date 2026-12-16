@@ -36,4 +36,13 @@ class ManifestsValidateTest {
             assertTrue(result.errors.isEmpty(), "manifest '$id' must have zero validation errors: ${result.errors}")
         }
     }
+
+    /** A step timeout at or below the port's own wait ends the step before the port can report UNCONFIRMED (H1-03). */
+    @Test fun `step timeouts outlast the port wait`() {
+        val call = ManifestLoader.load(loadResource("opcua.call"))
+        val write = ManifestLoader.load(loadResource("opcua.write"))
+        val callWait = yggdrasil.hermod.opcua.ncmd.SparkplugNcmdApplyPort.DEFAULT_DEADLINE_MS + BRIDGE_CALL_BUDGET_MS
+        assertTrue(call.timeoutMs > callWait, "opcua.call timeoutMs ${call.timeoutMs} must exceed the call wait $callWait")
+        assertTrue(write.timeoutMs > yggdrasil.hermod.opcua.ncmd.SparkplugNcmdApplyPort.DEFAULT_DEADLINE_MS, "opcua.write timeoutMs ${write.timeoutMs}")
+    }
 }
