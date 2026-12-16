@@ -76,6 +76,17 @@ API="http://localhost:18090"
 DRIFT="http://localhost:8081/api/drift"
 WORK="build/outbound-emit-gate"
 mkdir -p "$WORK"
+# H3 recovery API: one registered stream (R01 D2) and two bearer tokens made for this run only, kept as SHA-256 in the
+# token file (contract D2). The worker and the API both read HERMOD_STREAM_REGISTRY, so events carry stream line-1.
+RECOVERY_DIR="$WORK/recovery"; mkdir -p "$RECOVERY_DIR"
+RECOVERY_TOKEN="gate-$(date +%s%N)-$RANDOM"; OTHER_TOKEN="$RECOVERY_TOKEN-other"
+printf '{"version":1,"streams":[{"streamId":"line-1","group":"%s","edge":"%s","equipmentRef":"gate-line-1"}]}\n' \
+  "${HERMOD_EMIT_GROUP:-Hermod}" "${HERMOD_EMIT_EDGE:-Governance}" > "$RECOVERY_DIR/streams.json"
+{ printf '{"consumer":"gate","sha256":"%s","streams":["line-1"]}\n' "$(printf %s "$RECOVERY_TOKEN" | sha256sum | cut -c1-64)"
+  printf '{"consumer":"gate-other","sha256":"%s","streams":["line-2"]}\n' "$(printf %s "$OTHER_TOKEN" | sha256sum | cut -c1-64)"
+} > "$RECOVERY_DIR/tokens.jsonl"
+export HERMOD_STREAM_REGISTRY="$(native_path "$(pwd)/$RECOVERY_DIR/streams.json")"
+export HERMOD_RECOVERY_TOKENS="$(native_path "$(pwd)/$RECOVERY_DIR/tokens.jsonl")"
 # Canonical DESIRED values for POST /reconciliations. Without one, or without the sibling manifest.json
 # whose contentSha256 the API re-computes, it fails closed 409 canonical-unresolvable (since a01e5f9), so
 # no run could start. Unless the caller points at a published canonical, stage the bundled
@@ -371,6 +382,29 @@ done
 [ "$PEND" = "0" ] || fail "T5 $PEND execution(s) still pending terminal event creation: $(psql_q "SELECT string_agg(run_id || ':' || coalesce(last_error, '-'), ',') FROM event_pending")"
 [ "$UNSENT" = "0" ] || fail "T5 $UNSENT stored terminal event(s) never sent"
 echo "[GATE] T5 backlog OK: 0 pending creation, 0 pending publish"
+
+# ---------------------------------------------------------------------------
+echo "[GATE] ===== H3: recovery API — the ledger of stream line-1 over HTTP, with auth ====="
+code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+[ "$(code "$API/api/governance/events?stream=line-1")" = "401" ] || fail "H3 events without a token must be 401"
+[ "$(code -H "Authorization: Bearer $OTHER_TOKEN" "$API/api/governance/events?stream=line-1")" = "403" ] \
+  || fail "H3 a token for line-2 must get 403 on line-1"
+[ "$(code -H "Authorization: Bearer $RECOVERY_TOKEN" "$API/api/governance/events?stream=line-1&limit=0")" = "400" ] \
+  || fail "H3 limit=0 must be 400"
+DB_N=$(psql_q "SELECT count(*) FROM governance_event WHERE scope='line-1'")
+DB_MAX=$(psql_q "SELECT coalesce(max(position),0) FROM governance_event WHERE scope='line-1'")
+[ "$DB_N" -ge 1 ] || fail "H3 no governance event was stored under stream line-1 (is HERMOD_STREAM_REGISTRY read?)"
+[ "$DB_N" = "$DB_MAX" ] || fail "H3 positions of line-1 are not gapless: $DB_N rows, max position $DB_MAX"
+PAGE=$(curl -fsS -H "Authorization: Bearer $RECOVERY_TOKEN" "$API/api/governance/events?stream=line-1&after=0&limit=500") \
+  || fail "H3 GET /api/governance/events failed"
+API_N=$(printf %s "$PAGE" | grep -o '"eventId":"' | wc -l | tr -d ' ')
+[ "$API_N" = "$DB_N" ] || fail "H3 the API returned $API_N events of line-1, the ledger holds $DB_N"
+printf %s "$PAGE" | grep -q "\"nextPosition\":$DB_MAX," || fail "H3 nextPosition is not the last position $DB_MAX: $PAGE"
+SNAP=$(curl -fsS -H "Authorization: Bearer $RECOVERY_TOKEN" "$API/api/governance/snapshot?stream=line-1") \
+  || fail "H3 GET /api/governance/snapshot failed"
+printf %s "$SNAP" | grep -q "\"position\":$DB_MAX" || fail "H3 snapshot position is not $DB_MAX: $SNAP"
+! grep -q -e "$RECOVERY_TOKEN" -e "$OTHER_TOKEN" "$API_LOG" "$WORKER_LOG" || fail "H3 a bearer token appears in a log"
+echo "[GATE] H3 OK: 401/403/400 enforced; $API_N events of line-1 served (positions 1..$DB_MAX, nextPosition $DB_MAX); snapshot at $DB_MAX; no token in the logs"
 
 echo ""
 echo "[GATE] PASS run-outbound-emit-gate.sh"
