@@ -1,0 +1,120 @@
+# The outbound governance-event gate (scripts/run-outbound-emit-gate.sh) on Linux: hermod's stack (Postgres,
+# Temporal, Conductor), the gate's own HiveMQ CE broker, the embedded OPC UA sim, and the resequence twin checked
+# out at a pinned full commit SHA and run as its own process. Besides T1-T5 and H3 it runs the E07 and E08 cases
+# of the Yggdrasil implementation plan. The per-case summary (PASS/FAIL/BLOCKED), versions.json and the logs are
+# uploaded as an artifact.
+name: outbound-emit gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      twin_sha:
+        description: resequence-twin-lab commit (full 40-character SHA)
+        required: true
+        default: f495e1dc483c726a3860166f675d6cb998b8a3e1
+  pull_request:
+    paths:
+      - scripts/run-outbound-emit-gate.sh
+      - scripts/run-add-block-gate.sh
+      - scripts/lib/**
+      - scripts/compose/broker.yml
+      - authoring-api/src/main/kotlin/yggdrasil/hermod/authoring/ConductorEnginePort.kt
+      - authoring-api/src/main/kotlin/yggdrasil/hermod/authoring/emit/**
+      - authoring-api/src/main/kotlin/yggdrasil/hermod/authoring/recovery/**
+      - registry/src/main/kotlin/yggdrasil/hermod/registry/GovernanceEventLedger.kt
+      - registry/src/main/kotlin/yggdrasil/hermod/registry/ExecutionLedger.kt
+      - conductor-runtime/src/main/kotlin/yggdrasil/hermod/conductor/**
+      - .github/workflows/outbound-emit-gate.yml
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: outbound-emit gate (E07, E08)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      TWIN_SHA: ${{ inputs.twin_sha || 'f495e1dc483c726a3860166f675d6cb998b8a3e1' }}
+    steps:
+      - name: Check the twin pin is a full commit SHA
+        run: |
+          echo "$TWIN_SHA" | grep -Eq '^[0-9a-f]{40}$' || { echo "twin_sha must be a full 40-character commit SHA, got '$TWIN_SHA'"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          path: hermod
+
+      - uses: actions/checkout@v4
+        with:
+          repository: yggdrasil-iiot/resequence-twin-lab
+          ref: ${{ env.TWIN_SHA }}
+          path: twin
+
+      - name: Check the twin checkout is the pinned commit
+        run: test "$(git -C twin rev-parse HEAD)" = "$TWIN_SHA"
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: temurin
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Start hermod's stack
+        working-directory: hermod
+        run: |
+          docker compose up -d postgres temporal conductor
+          for i in $(seq 1 60); do
+            docker compose exec -T temporal temporal operator cluster health --address temporal:7233 >/dev/null 2>&1 && break
+            sleep 5
+          done
+          docker compose exec -T temporal temporal operator cluster health --address temporal:7233
+          for i in $(seq 1 60); do
+            curl -sf http://localhost:18088/health | grep -q '"healthy":true' && break
+            sleep 5
+          done
+          curl -sf http://localhost:18088/health | grep -q '"healthy":true'
+          bash scripts/init-db.sh
+
+      - name: Build the twin once (the gate starts it with mvn spring-boot:run)
+        run: mvn -B -ntp -q -f twin/control/pom.xml -DskipTests compile
+
+      - name: Publish the example plugin (the worker binds demo-with-greet)
+        working-directory: hermod
+        run: bash scripts/run-add-block-gate.sh
+
+      - name: Outbound-emit gate
+        working-directory: hermod
+        env:
+          GATE_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: TWIN_DIR="$GITHUB_WORKSPACE/twin" PYTHON=python bash scripts/run-outbound-emit-gate.sh
+
+      - name: Case results
+        if: always()
+        run: |
+          f=$(ls hermod/build/outbound-emit-gate/reports/*/summary.json 2>/dev/null | head -1)
+          [ -n "$f" ] || { echo "no summary.json was written" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
+          python - "$f" <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          s = json.load(open(sys.argv[1], encoding="utf-8"))
+          print(f"result={s['result']} PASS={s['counts']['PASS']} FAIL={s['counts']['FAIL']} BLOCKED={s['counts']['BLOCKED']}")
+          print()
+          for c in s["cases"]:
+              print(f"- {c['caseId']}: {c['result']} - {c.get('actual') or c.get('skipReason') or ''}")
+          EOF
+          cat hermod/build/outbound-emit-gate/reports/*/versions.json | tee -a "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload reports and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: outbound-emit-gate
+          path: |
+            hermod/build/outbound-emit-gate/reports/
+            hermod/build/outbound-emit-gate/*.log
+            hermod/build/outbound-emit-gate/*.jsonl
+            hermod/build/outbound-emit-gate/*.json
+          if-no-files-found: warn

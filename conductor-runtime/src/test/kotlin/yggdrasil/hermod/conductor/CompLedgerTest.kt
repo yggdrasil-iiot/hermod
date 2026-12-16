@@ -57,6 +57,25 @@ class CompLedgerTest {
     }
 
     @Test
+    fun `a fault is armed only for its own key and phase, and an absent fault_inject table means none`() {
+        Db.connect().use { c -> c.createStatement().use { it.execute("DROP TABLE IF EXISTS fault_inject") } }
+        assertEquals(false, ledger.isFaultArmed("ei-x", "comp-query"))
+        Db.connect().use { c -> c.createStatement().use {
+            it.execute("CREATE TABLE fault_inject (block_id text NOT NULL, phase text NOT NULL DEFAULT 'forward', PRIMARY KEY (block_id, phase))")
+            it.execute("INSERT INTO fault_inject VALUES ('ei-x', 'comp-query'), ('db.upsert', 'compensate')")
+        } }
+        try {
+            assertEquals(true, ledger.isFaultArmed("ei-x", "comp-query"))
+            assertEquals(false, ledger.isFaultArmed("ei-y", "comp-query"))
+            assertEquals(false, ledger.isFaultArmed("ei-x", "rerun-id"))
+            assertEquals(true, ledger.isCompensateFaultArmed("db.upsert"))
+            assertEquals(false, ledger.isCompensateFaultArmed("ei-x"))
+        } finally {
+            Db.connect().use { c -> c.createStatement().use { it.execute("DROP TABLE fault_inject") } }
+        }
+    }
+
+    @Test
     fun `read-for-compensation returns null for unknown node`() {
         assertNull(ledger.readForCompensation("ei-none", "nX"))
     }

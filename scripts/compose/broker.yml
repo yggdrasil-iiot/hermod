@@ -19,7 +19,7 @@ services:
     image: hivemq/hivemq-ce:latest   # the tag cached locally in the gate environment
     container_name: hermod-emit-broker
     ports:
-      - "1883:1883"                  # plain MQTT to the host; hermod API + twin both connect to tcp://localhost:1883
+      - "${HERMOD_EMIT_BROKER_PORT:-1883}:1883"   # plain MQTT to the host (HERMOD_EMIT_BROKER_PORT moves it off 1883)
 
   # --- Lighter substitute (uncomment and comment out hivemq-ce above if desired) ---
   # mosquitto:
