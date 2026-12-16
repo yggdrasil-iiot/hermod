@@ -55,9 +55,9 @@ class OpcUaCallBlock(
 
         val port = effectiveApply
         val outcome = if (port is TrackedApplyPort) {
-            port.call(ApplyAttempts.key(input, id, "activate"), commandNodeId, doneNodeId, 30_000L, doneClear)
+            port.call(ApplyAttempts.key(input, id, "activate"), commandNodeId, doneNodeId, BRIDGE_CALL_BUDGET_MS, doneClear)
         } else {
-            port.call(commandNodeId, doneNodeId, timeoutMs = 30_000L, doneClear = doneClear)
+            port.call(commandNodeId, doneNodeId, timeoutMs = BRIDGE_CALL_BUDGET_MS, doneClear = doneClear)
         }
         if (outcome.state == ApplyState.UNCONFIRMED) {
             tryAudit(input.runId, id, "activate", commandNodeId, null, true, null, AuditOutcome.UNCONFIRMED, outcome.cmdId)
@@ -82,3 +82,6 @@ class OpcUaCallBlock(
         }
     }
 }
+
+/** The bridge's poll budget for one activate call (the call's rising-edge wait at Heimdall). */
+const val BRIDGE_CALL_BUDGET_MS = 30_000L

@@ -1,22 +1,26 @@
-# The R2 NCMD gate (scripts/run-r2-ncmd-gate.sh) on Linux: hermod's stack (Postgres, Temporal,
-# Conductor), a bifrost checkout that provides Heimdall, the command policy and the HiveMQ CE
-# compose service, and the embedded OPC UA sim. It runs by hand with any bifrost ref, and on PRs
-# that change the gate or its helpers (against bifrost main). versions.txt names the two commits
-# and the images that ran, so a result can be tied to the exact combination.
+# The R2 NCMD gate with the E05 checks (scripts/run-r2-ncmd-gate.sh) on Linux: hermod's stack
+# (Postgres, Temporal, Conductor), a bifrost checkout at a pinned full commit SHA that provides
+# Heimdall, the gates CLI, the example policies, the activation fixtures and the HiveMQ CE compose
+# service, and the embedded OPC UA sim. It runs by hand with any bifrost commit, and on PRs that
+# change the gate or its helpers (against the default commit below). The gate writes
+# summary.json and versions.json under build/r2-ncmd-gate/reports/<run-id>/; versions.txt also
+# names the two commits and the images that ran.
 name: r2 NCMD gate
 
 on:
   workflow_dispatch:
     inputs:
-      bifrost_ref:
-        description: bifrost commit, branch or tag to test against
+      bifrost_sha:
+        description: bifrost commit to test against (full 40-character SHA)
         required: true
-        default: main
+        default: 4d80b35ee2646fcefead70683a2701385ad069a0
   pull_request:
     paths:
       - scripts/run-r2-ncmd-gate.sh
       - scripts/run-add-block-gate.sh
       - scripts/lib/**
+      - opcua/build.gradle.kts
+      - opcua/src/test/kotlin/yggdrasil/hermod/opcua/ReadNodeMain.kt
       - .github/workflows/r2-ncmd-gate.yml
 
 permissions:
@@ -26,10 +30,15 @@ jobs:
   gate:
     name: r2 NCMD gate
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
-      BIFROST_REF: ${{ inputs.bifrost_ref || 'main' }}
+      BIFROST_SHA: ${{ inputs.bifrost_sha || '4d80b35ee2646fcefead70683a2701385ad069a0' }}
+      E05_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
     steps:
+      - name: Check the bifrost commit is a full SHA
+        run: |
+          echo "$BIFROST_SHA" | grep -Eq '^[0-9a-f]{40}$' || { echo "bifrost_sha must be a full 40-character SHA, got '$BIFROST_SHA'"; exit 1; }
+
       - uses: actions/checkout@v4
         with:
           path: hermod
@@ -37,7 +46,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: yggdrasil-iiot/bifrost
-          ref: ${{ env.BIFROST_REF }}
+          ref: ${{ env.BIFROST_SHA }}
           path: bifrost
 
       - uses: actions/setup-java@v4
@@ -60,7 +69,7 @@ jobs:
         working-directory: hermod
         run: bash scripts/run-add-block-gate.sh
 
-      - name: R2 NCMD gate
+      - name: R2 NCMD gate with the E05 checks
         working-directory: hermod
         run: BIFROST_DIR="$GITHUB_WORKSPACE/bifrost" bash scripts/run-r2-ncmd-gate.sh
 
@@ -70,7 +79,7 @@ jobs:
           {
             echo "hermod=$(git -C hermod rev-parse HEAD)"
             echo "bifrost=$(git -C bifrost rev-parse HEAD)"
-            echo "bifrost_ref=$BIFROST_REF"
+            echo "bifrost_sha=$BIFROST_SHA"
             docker images --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}' \
               | grep -E 'hivemq|postgres|temporal|conductor' || true
           } | tee versions.txt | tee -a "$GITHUB_STEP_SUMMARY"
@@ -83,5 +92,9 @@ jobs:
           path: |
             versions.txt
             hermod/build/r2-ncmd-gate/*.log
+            hermod/build/r2-ncmd-gate/b1-04/*.log
+            hermod/build/r2-ncmd-gate/b1-05/*.log
+            hermod/build/r2-ncmd-gate/proxy/events.log
+            hermod/build/r2-ncmd-gate/reports/**
             /tmp/gate-worker.log
           if-no-files-found: warn

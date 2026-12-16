@@ -10,6 +10,8 @@ forward: { handler: "yggdrasil.hermod.opcua.OpcUaCallBlock" }
 idempotency: { strategy: NONE }
 compensation: { reversibility: IRREVERSIBLE, kind: NONE }
 retry: { maxAttempts: 1, backoff: { initialMs: 100, maxMs: 100 } }
-timeoutMs: 30000
+# Above the port's call wait (SparkplugNcmdApplyPort.DEFAULT_DEADLINE_MS + OpcUaCallBlock.BRIDGE_CALL_BUDGET_MS = 45 s):
+# a shorter step timeout ends the step before the port can report UNCONFIRMED, and the step then compensates.
+timeoutMs: 60000
 sideEffects: [ACTUATION]
 human: { requireApprovalBefore: true }

@@ -53,7 +53,7 @@ class SparkplugNcmdApplyPort(
     private val transport: MqttTransport,
     private val group: String,
     private val edge: String,
-    private val deadlineMs: Long = 15_000,
+    private val deadlineMs: Long = DEFAULT_DEADLINE_MS,
     private val idgen: () -> String = { UUID.randomUUID().toString() },
     private val signer: CommandSigner? = null,
     private val attempts: CommandAttemptStore = InMemoryCommandAttemptStore(),
@@ -237,6 +237,9 @@ class SparkplugNcmdApplyPort(
     }
 
     companion object {
+        /** Base await deadline for write and read; a call waits this plus the bridge's own poll budget. */
+        const val DEFAULT_DEADLINE_MS = 15_000L
+
         /** Slack added to an attempt's deadline before a SENDING row is taken as abandoned by a stopped process. */
         const val STALE_MARGIN_MS = 5_000L
 

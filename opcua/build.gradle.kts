@@ -60,6 +60,17 @@ tasks.register<JavaExec>("perturb") {
     }
 }
 
+// E05 gate helper (run-r2-ncmd-gate.sh): read one node from the running sim, the device-side evidence used to
+// resolve an unconfirmed command. Test source set, like perturb.
+tasks.register<JavaExec>("readNode") {
+    group = "verification"
+    description = "Read one node from the running OPC-UA sim and print its value."
+    mainClass.set("yggdrasil.hermod.opcua.ReadNodeMainKt")
+    classpath = sourceSets["test"].runtimeClasspath
+    fwd()
+    doFirst { args(project.findProperty("node") as String? ?: error("-Pnode required")) }
+}
+
 // R4 FSM gate helper (run-fsm-gate.sh): read live state + govern + print ALLOW/DENY (no dispatch).
 // Test source set keeps :opcua/src/main untouched (cf. perturb/PerturbMain).
 tasks.register<JavaExec>("fsmGovern") {
