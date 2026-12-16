@@ -24,6 +24,27 @@ object SpbNodeCodec {
             .createPropertySet()
     ).createMetric()
 
+    /**
+     * R01 D7 (docs/contracts/r01-execution-instance.md): the event's identity in the governance_event ledger. Declared
+     * in NBIRTH without a value and sent in every NDATA; a field the event does not carry (an event built before R01,
+     * or a run without a stream) goes out as a null metric of its declared type, never as a made-up value.
+     */
+    private val r01Metrics = listOf(
+        "Governance/Stream" to MetricDataType.String,
+        "Governance/EventId" to MetricDataType.String,
+        "Governance/ExecutionInstanceId" to MetricDataType.String,
+        "Governance/RunGeneration" to MetricDataType.Int64,
+        "Governance/EventSequence" to MetricDataType.Int32,
+        "Governance/Position" to MetricDataType.Int64,
+        "Governance/SchemaVersion" to MetricDataType.Int32,
+    )
+
+    private fun r01Values(ev: GovernanceEvent): List<Any?> = listOf(
+        ev.stream, ev.eventId, ev.executionInstanceId, ev.runGeneration, ev.eventSequence, ev.position, ev.schemaVersion,
+    )
+
+    private fun nullable(name: String, type: MetricDataType, v: Any?) = MetricBuilder(name, type, v).createMetric()
+
     private fun bdSeqMetric(bdSeq: Long) =
         MetricBuilder("bdSeq", MetricDataType.Int64, bdSeq).createMetric()
 
@@ -39,6 +60,7 @@ object SpbNodeCodec {
             .addMetric(MetricBuilder("Governance/LastEventTimestamp", MetricDataType.Int64, 0L).createMetric())
             .addMetric(MetricBuilder(SparkplugMeta.METRIC_NODE_REBIRTH, MetricDataType.Boolean, false).createMetric())
             .addMetric(bdSeqMetric(bdSeq))
+        r01Metrics.forEach { (name, type) -> b.addMetric(nullable(name, type, null)) }
         setpoints.forEach { b.addMetric(setpointMetric(it)) }
         return SparkplugBPayloadEncoder().getBytes(b.createPayload(), false)
     }
@@ -53,6 +75,7 @@ object SpbNodeCodec {
             .addMetric(str("Governance/LastCompOutcome", ev.compOutcome))
             .addMetric(str("Governance/DefRef", ev.defRef))
             .addMetric(MetricBuilder("Governance/LastEventTimestamp", MetricDataType.Int64, ev.atMillis).createMetric())
+        r01Metrics.zip(r01Values(ev)).forEach { (m, v) -> b.addMetric(nullable(m.first, m.second, v)) }
         ev.nodes.forEach { b.addMetric(setpointMetric(it)) }
         return SparkplugBPayloadEncoder().getBytes(b.createPayload(), false)
     }
