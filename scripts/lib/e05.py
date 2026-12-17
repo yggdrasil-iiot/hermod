@@ -170,11 +170,7 @@ class Proxy:
             # One CLOSE line per direction: which side ended a connection, and when, shows a link that
             # stayed open on one side after the broker went away.
             self.log("CLOSE %d c2b %s" % (n, why))
-            for s in (client, up):
-                try:
-                    s.close()
-                except OSError:
-                    pass
+            self.end(client, up)
 
     def b2c(self, client, up, up_lock, n):
         why = "ended"
@@ -212,11 +208,23 @@ class Proxy:
             why = self.reason(e)
         finally:
             self.log("CLOSE %d b2c %s" % (n, why))
-            for s in (client, up):
-                try:
-                    s.close()
-                except OSError:
-                    pass
+            self.end(client, up)
+
+    @staticmethod
+    def end(client, up):
+        # shutdown before close: the other direction's thread is still blocked in recv on these sockets,
+        # and close() alone neither wakes it nor sends a FIN while that recv holds the socket. Without the
+        # shutdown a client kept a connection whose broker was gone until its own keepalive gave up (up to
+        # a minute), and a command sent in that window was lost.
+        for s in (client, up):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
 
 
 def cmd_proxy(a):
