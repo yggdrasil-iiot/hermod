@@ -45,6 +45,9 @@ jobs:
       - name: Test
         run: bash gradlew --no-daemon test
 
+      - name: Relay self-test (E05 proxy)
+        run: python3 scripts/lib/test_e05_relay.py -v
+
       - name: Test counts (skipped is not passed)
         if: always()
         run: |
