@@ -44,6 +44,41 @@
 #   # expect: [GATE] PASS run-outbound-emit-gate.sh ... exit 0
 # HERMOD_EMIT_BROKER_PORT moves the broker's host port (default 1883) when 1883 is taken; a port that stays taken is
 # BLOCKED, not FAIL.
+#
+# PROFILES (HERMOD_EMIT_GATE_PROFILE; any other value is BLOCKED, exit 2). The profile is recorded in summary.json and
+# versions.json and printed in the final PASS line.
+#   unsigned-direct (default): the worker writes OPC UA directly (HERMOD_APPLY_MODE=direct, bypassing Heimdall) and the
+#       API and the twin read an unsigned canonical (HERMOD_REQUIRE_ATTESTATION=0). A PASS in this profile is a PASS
+#       with the unsigned exception on.
+#   signed: the same 31 cases with the signing bars on.
+#     - Canonical: model/recipe-setpoints.yaml is published SIGNED as recipe line1@1.0.0 into a throwaway registry
+#       under build/ with Bifrost's gates CLI (`provenance publish --by alice`, this checkout as the source repo; alice
+#       gets a key from Bifrost's own `identity keygen`, the registry's trust anchor and a `publish` rule). The API
+#       runs with HERMOD_REQUIRE_ATTESTATION=1 and the twin loads the same publication and reports it SIGNED by alice.
+#     - Commands: HERMOD_APPLY_MODE=ncmd and HERMOD_REQUIRE_SIGNED_COMMANDS=true; the worker signs every write and
+#       call as recipe-writer with a key file. Heimdall (bifrost `heimdall/`, built from BIFROST_DIR) bridges NCMD to
+#       the OPC UA sim with REQUIRE_SIGNED_COMMAND=on, ENFORCEMENT_LOG_ONLY=off, REQUIRE_MATCHING_RULE=on, bifrost's
+#       command-only example policy (heimdall/registry/policy.command.json) and a copy of heimdall/registry whose trust
+#       anchor registers recipe-writer. REQUIRE_SIGNED_ACTIVATION stays off, as in the r2 NCMD gate's main run: the
+#       saga's activate step is an NCMD method call authorized by the signed command policy, and no recipe activation
+#       record is bound at the edge (that bar is proven by run-r2-ncmd-gate.sh B1-05).
+#     - NCMD travels over a second broker (hivemq-cmd in scripts/compose/broker.yml, HERMOD_EMIT_CMD_BROKER_PORT,
+#       default 1884). T4 and E07 stop the emit broker only, so the command path stays up as it does in the direct
+#       profile and those cases keep their meaning (emit fail-open, not command-path loss).
+#     - Profile check: before T1 and again before PASS the gate reads each launched process's own evidence (the
+#       Heimdall start line and ready state, the worker's ncmd line, the API's "canonical attestation:" boot line and
+#       "attested by alice" per reconciliation, the twin's /api/drift attestation, Heimdall's command ledger subjects)
+#       and refuses to report PASS (FAIL, exit 1) when any setting above is off. T1, T2 and T4 also assert that their
+#       writes were applied by Heimdall ([BRIDGE] APPLY lines).
+#     - Keys and registries are made per run under build/outbound-emit-gate/signed/; private keys are deleted at exit.
+#       Nothing signed is committed. BIFROST_DIR must point at a bifrost checkout (Maven builds the heimdall and gates
+#       jars); BIFROST_SHA, when set, must equal its HEAD.
+#   Negative controls (signed only, HERMOD_EMIT_GATE_CONTROL): attestation-off (HERMOD_REQUIRE_ATTESTATION=0),
+#     apply-direct (HERMOD_APPLY_MODE=direct), worker-signing-optional (HERMOD_REQUIRE_SIGNED_COMMANDS unset) and
+#     heimdall-unsigned (REQUIRE_SIGNED_COMMAND=off) turn one setting off; the profile check must refuse the run for
+#     that setting (summary.json profileCheck), so a control run never passes.
+#   Signed example:
+#     HERMOD_EMIT_GATE_PROFILE=signed BIFROST_DIR=/path/to/bifrost TWIN_DIR=... bash scripts/run-outbound-emit-gate.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Shared gate helpers (native_path, psql_q, kill_jvms_by, wait_for_log, wait_http_ok, wait_tcp).
@@ -68,8 +103,42 @@ export HERMOD_DB_PASS="${HERMOD_DB_PASS:-hermod}"
 export HERMOD_WF_POLL_MS="${HERMOD_WF_POLL_MS:-3000}"
 export HERMOD_FAULT_INJECT=1
 export HERMOD_OPCUA_URL="${HERMOD_OPCUA_URL:-opc.tcp://localhost:48400}"
-export HERMOD_APPLY_MODE=direct   # this gate proves the direct OPC UA write path, which bypasses Heimdall; it must be named explicitly (default is ncmd)
-export HERMOD_REQUIRE_ATTESTATION=0   # this gate feeds an unsigned canonical; it names the mode so it does not depend on the default
+# ---- Profile (see PROFILES in the header). An invalid value is reported BLOCKED once the report helpers exist.
+PROFILE="${HERMOD_EMIT_GATE_PROFILE:-unsigned-direct}"
+CONTROL="${HERMOD_EMIT_GATE_CONTROL:-}"
+PROFILE_ERROR=""
+PROFILE_CHECK="not applicable ($PROFILE)"
+HEIMDALL_SIGNED=on
+case "$PROFILE" in
+  unsigned-direct)
+    [ -z "$CONTROL" ] || PROFILE_ERROR="HERMOD_EMIT_GATE_CONTROL='$CONTROL' applies to the signed profile only"
+    export HERMOD_APPLY_MODE=direct   # this profile proves the direct OPC UA write path, which bypasses Heimdall; it must be named explicitly (default is ncmd)
+    export HERMOD_REQUIRE_ATTESTATION=0   # this profile feeds an unsigned canonical; it names the mode so it does not depend on the default
+    ;;
+  signed)
+    PROFILE_CHECK="pending"
+    export HERMOD_APPLY_MODE=ncmd
+    export HERMOD_REQUIRE_ATTESTATION=1
+    export HERMOD_REQUIRE_SIGNED_COMMANDS=true
+    export HERMOD_COMMAND_PRINCIPAL=recipe-writer   # HERMOD_COMMAND_KEY_FILE is set once the key exists (step S)
+    export HERMOD_SPB_GROUP="${HERMOD_SPB_GROUP:-Bifrost:Line1}"
+    export HERMOD_SPB_EDGE="${HERMOD_SPB_EDGE:-recipe-edge-cmd}"
+    export HERMOD_EMIT_CMD_BROKER_PORT="${HERMOD_EMIT_CMD_BROKER_PORT:-1884}"
+    CMD_BROKER_PORT="$HERMOD_EMIT_CMD_BROKER_PORT"
+    export HERMOD_MQTT_URL="tcp://localhost:$CMD_BROKER_PORT"   # the worker's NCMD transport (Heimdall listens there)
+    # A negative control turns exactly one setting off; the profile check must then refuse the run for it.
+    case "$CONTROL" in
+      "") ;;
+      attestation-off) export HERMOD_REQUIRE_ATTESTATION=0 ;;
+      apply-direct) export HERMOD_APPLY_MODE=direct ;;
+      worker-signing-optional) unset HERMOD_REQUIRE_SIGNED_COMMANDS ;;
+      heimdall-unsigned) HEIMDALL_SIGNED=off ;;
+      *) PROFILE_ERROR="HERMOD_EMIT_GATE_CONTROL='$CONTROL' is not a control; use attestation-off, apply-direct, worker-signing-optional or heimdall-unsigned" ;;
+    esac
+    [ -z "${HERMOD_RECIPE_SETPOINTS:-}" ] || PROFILE_ERROR="HERMOD_RECIPE_SETPOINTS is set; the signed profile publishes its own signed canonical, unset it"
+    ;;
+  *) PROFILE_ERROR="HERMOD_EMIT_GATE_PROFILE='$PROFILE' is not a profile; use unsigned-direct (the default) or signed" ;;
+esac
 # ---- Outbound-emit wire config. Read by EmitConfig via System.getenv INSIDE the :authoring-api JVM.
 # NOTE (env forwarding, grounded): the emitter lives in :authoring-api, NOT the worker. `:app`'s
 # forwardHermodEnv also forwards HERMOD_EMIT_* to the worker, which ignores them (it does not emit). The
@@ -130,9 +199,11 @@ case_pass() { case_record PASS "$1" ""; CUR_CASE=""; }
 # Writes summary.json: the recorded cases plus every planned case not reached, as BLOCKED.
 write_summary() {
   local overall="$1"
+  GATE_PROFILE="$PROFILE" GATE_CONTROL="$CONTROL" GATE_PROFILE_CHECK="$PROFILE_CHECK" \
   "$PY" - "$REPORT" "$overall" "$FIRST_STOP" $ALL_CASES <<'PY' || true
 import json, sys, os
 rep, overall, stop, planned = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+profile, control, pcheck = (os.environ.get(k) for k in ("GATE_PROFILE", "GATE_CONTROL", "GATE_PROFILE_CHECK"))
 cases = [json.loads(l) for l in open(os.path.join(rep, "cases.jsonl"), encoding="utf-8") if l.strip()]
 seen = {c["caseId"] for c in cases}
 for p in planned:
@@ -141,14 +212,20 @@ for p in planned:
                       "skipReason": "not reached: " + (stop or "the run stopped early"), "inputSha256": None,
                       "durationMs": 0})
 counts = {r: sum(1 for c in cases if c["result"] == r) for r in ("PASS", "FAIL", "BLOCKED")}
-json.dump({"gate": "run-outbound-emit-gate.sh", "result": overall, "counts": counts, "cases": cases},
+json.dump({"gate": "run-outbound-emit-gate.sh", "profile": profile, "control": control or None,
+           "profileCheck": pcheck, "result": overall, "counts": counts, "cases": cases},
           open(os.path.join(rep, "summary.json"), "w", encoding="utf-8"), indent=2)
-print("[GATE] summary: %s (PASS %d, FAIL %d, BLOCKED %d) -> %s" % (overall, counts["PASS"], counts["FAIL"],
-      counts["BLOCKED"], os.path.join(rep, "summary.json")))
+print("[GATE] summary: %s profile=%s (PASS %d, FAIL %d, BLOCKED %d) -> %s" % (overall, profile, counts["PASS"],
+      counts["FAIL"], counts["BLOCKED"], os.path.join(rep, "summary.json")))
 PY
 }
 write_versions() {
-  { printf '{"hermod":"%s","hermodDirty":%s,' "$(git rev-parse HEAD)" "$([ -z "$(git status --porcelain)" ] && echo false || echo true)"
+  { printf '{"profile":"%s","control":%s,' "$PROFILE" "$([ -n "$CONTROL" ] && printf '"%s"' "$CONTROL" || echo null)"
+    printf '"hermod":"%s","hermodDirty":%s,' "$(git rev-parse HEAD)" "$([ -z "$(git status --porcelain)" ] && echo false || echo true)"
+    if [ "$PROFILE" = signed ] && [ -n "${BIFROST_DIR:-}" ]; then
+      printf '"bifrost":"%s","bifrostDirty":%s,' "$(git -C "$BIFROST_DIR" rev-parse HEAD 2>/dev/null || echo unknown)" \
+        "$([ -z "$(git -C "$BIFROST_DIR" status --porcelain --untracked-files=no 2>/dev/null)" ] && echo false || echo true)"
+    else printf '"bifrost":null,'; fi
     printf '"twin":"%s",' "$(git -C "$TWIN_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
     printf '"images":['
     docker images --digests --format '{{json .}}' 2>/dev/null \
@@ -177,7 +254,8 @@ TWIN_TOKEN_FILE="$(native_path "$(pwd)/$RECOVERY_DIR/twin.token")"
 # whose contentSha256 the API re-computes, it fails closed 409 canonical-unresolvable (since a01e5f9), so
 # no run could start. Unless the caller points at a published canonical, stage the bundled
 # model/recipe-setpoints.yaml with a local manifest (defRef = this checkout's HEAD).
-if [ -z "${HERMOD_RECIPE_SETPOINTS:-}" ]; then
+# The signed profile publishes a signed canonical instead (step S below).
+if [ "$PROFILE" = unsigned-direct ] && [ -z "${HERMOD_RECIPE_SETPOINTS:-}" ]; then
   CANON_DIR="$WORK/canonical"; mkdir -p "$CANON_DIR"
   cp model/recipe-setpoints.yaml "$CANON_DIR/recipe-setpoints.yaml"
   printf '{"kind":"recipe","ref":"recipe-setpoints","version":"gate","defRef":"%s","contentSha256":"%s","sourcePath":"model/recipe-setpoints.yaml","publishedAt":0}\n' \
@@ -195,6 +273,15 @@ CAP="$WORK/emit-capture.log"       # :opcua:emitProbe capture output (one line p
 
 BROKER_COMPOSE="$(native_path scripts/compose/broker.yml)"
 PROBE_PID=""
+# Signed profile (step S): throwaway registries, keys and Heimdall's command ledger. HEIMDALL_JAR is set in step S.
+SIGNED_DIR="$WORK/signed"
+BRIDGE_LOG="$WORK/bridge.log"
+HEIMDALL_JAR=""
+# Kills only the Heimdall JVMs started from this run's jar (jps -lm shows the jar path of a -jar launch).
+kill_heimdall() {
+  [ -n "$HEIMDALL_JAR" ] || return 0
+  { jps -lm 2>/dev/null | grep -iF "$HEIMDALL_JAR" || true; } | awk '{print $1}' | while read -r p; do kill_pid_tree "$p"; done
+}
 PROXY_PID=""
 CWORKER_LOG="$WORK/conductor-worker.log"
 PROXY_LOG="$WORK/conductor-proxy.jsonl"
@@ -214,13 +301,16 @@ cleanup() {
   kill_jvms_by "yggdrasil.hermod.opcua.SimMainKt" || true
   kill_jvms_by "yggdrasil.hermod.opcua.emit.EmitProbeMain" || true
   kill_jvms_by "ResequenceTwinControlApplication" || true
+  kill_heimdall || true
   [ -n "$PROBE_PID" ] && { taskkill //F //T //PID "$PROBE_PID" >/dev/null 2>&1 || kill "$PROBE_PID" >/dev/null 2>&1 || true; }
   [ -n "$PROXY_PID" ] && { kill_pid_tree "$PROXY_PID" || true; }
   [ -s "$WORK/proxy.pid" ] && { kill_pid_tree "$(cat "$WORK/proxy.pid")" || true; rm -f "$WORK/proxy.pid"; }
   # The trigger and fault rows below are this gate's own test fixtures; leave the shared database without them.
   psql_q "DROP TRIGGER IF EXISTS gate_event_claim_fault ON governance_event; DROP FUNCTION IF EXISTS gate_event_claim_fault()" >/dev/null 2>&1 || true
-  docker compose -f "$BROKER_COMPOSE" down >/dev/null 2>&1 || true
+  if [ "$PROFILE" = signed ]; then docker compose -f "$BROKER_COMPOSE" --profile signed down >/dev/null 2>&1 || true
+  else docker compose -f "$BROKER_COMPOSE" down >/dev/null 2>&1 || true; fi
   rm -f "$RECOVERY_DIR/twin.token"   # the run's bearer token; only its SHA-256 stays in tokens.jsonl
+  rm -rf "$SIGNED_DIR/keys" 2>/dev/null || true   # signed profile: the run's private keys are never kept
   write_versions
 }
 trap cleanup EXIT
@@ -249,6 +339,8 @@ blocked() {  # a missing prerequisite: never PASS, never FAIL
   exit 2
 }
 
+[ -z "$PROFILE_ERROR" ] || blocked "$PROFILE_ERROR"
+echo "[GATE] profile=$PROFILE${CONTROL:+ control=$CONTROL} ; HERMOD_APPLY_MODE=$HERMOD_APPLY_MODE ; HERMOD_REQUIRE_ATTESTATION=$HERMOD_REQUIRE_ATTESTATION"
 # Cross-repo dependency: the twin checkout (the dir containing control/pom.xml). Fail-closed if unset/missing.
 TWIN_DIR="${TWIN_DIR:-/path/to/resequence-twin-lab}"
 [ -f "$TWIN_DIR/control/pom.xml" ] || blocked "no control/pom.xml under TWIN_DIR='$TWIN_DIR' — point TWIN_DIR at the resequence-twin-lab checkout"
@@ -259,6 +351,59 @@ command -v mvn >/dev/null 2>&1 || blocked "mvn is not on PATH (the twin runs wit
 docker compose exec -T postgres pg_isready -U hermod >/dev/null 2>&1 || blocked "the compose postgres service is not running"
 curl -sf "$CSERVER/health" 2>/dev/null | grep -q '"healthy":true' \
   || blocked "Conductor is not healthy at $CSERVER (docker compose up -d conductor)"
+
+if [ "$PROFILE" = signed ]; then
+  # Cross-repo dependency of the signed profile: a bifrost checkout (heimdall/ and gates/, the example command policy).
+  BIFROST_DIR="${BIFROST_DIR:-}"
+  [ -n "$BIFROST_DIR" ] || blocked "the signed profile needs BIFROST_DIR (a bifrost checkout with heimdall/ and gates/)"
+  [ -f "$BIFROST_DIR/pom.xml" ] || blocked "no pom.xml under BIFROST_DIR='$BIFROST_DIR'"
+  [ -f "$BIFROST_DIR/heimdall/registry/policy.command.json" ] || blocked "no heimdall/registry/policy.command.json under BIFROST_DIR"
+  [ -f "$BIFROST_DIR/heimdall/registry/conformance/Line1-Mixer/1.0.0.json" ] || blocked "no heimdall/registry/conformance/Line1-Mixer/1.0.0.json under BIFROST_DIR"
+  if [ -n "${BIFROST_SHA:-}" ]; then
+    [ "$(git -C "$BIFROST_DIR" rev-parse HEAD 2>/dev/null)" = "$BIFROST_SHA" ] \
+      || blocked "BIFROST_DIR is at $(git -C "$BIFROST_DIR" rev-parse HEAD 2>/dev/null || echo unknown), not BIFROST_SHA=$BIFROST_SHA"
+  fi
+  bash -c "echo > /dev/tcp/localhost/$CMD_BROKER_PORT" >/dev/null 2>&1 \
+    && blocked "host port $CMD_BROKER_PORT (command broker) is already in use (set HERMOD_EMIT_CMD_BROKER_PORT)"
+
+  echo "[GATE] step S: build Heimdall + gates (bifrost $(git -C "$BIFROST_DIR" rev-parse --short HEAD 2>/dev/null)), keys, signed canonical, edge registry"
+  rm -rf "$SIGNED_DIR"; mkdir -p "$SIGNED_DIR"
+  ( cd "$BIFROST_DIR" && mvn -q -pl heimdall,gates -am -DskipTests package ) >"$SIGNED_DIR/bifrost-build.log" 2>&1 \
+    || { tail -40 "$SIGNED_DIR/bifrost-build.log"; fail "Heimdall/gates build failed (see $SIGNED_DIR/bifrost-build.log)"; }
+  HEIMDALL_JAR="$(native_path "$BIFROST_DIR/heimdall/target/bifrost-heimdall.jar")"
+  GATES_JAR="$(native_path "$BIFROST_DIR/gates/target/bifrost-gates.jar")"
+  [ -f "$HEIMDALL_JAR" ] && [ -f "$GATES_JAR" ] || fail "heimdall or gates jar missing after the bifrost build"
+  kill_heimdall   # an orphan of an aborted earlier run would hold Heimdall's MQTT client id
+  SKEYS="$SIGNED_DIR/keys"; CREG="$SIGNED_DIR/canonical-registry"; HREG="$SIGNED_DIR/heimdall-registry"
+  LEDGER="$SIGNED_DIR/command-ledger"
+  mkdir -p "$SKEYS" "$CREG/identity"
+  SKEYS_N="$(native_path "$(pwd)/$SKEYS")"
+  # Publisher: alice, registered in the publication registry's trust anchor, holding `publish` on recipe line1.
+  java -jar "$GATES_JAR" identity keygen alice --out "$SKEYS_N" 2>>"$SIGNED_DIR/publish.log" | head -1 > "$CREG/identity/authorized-keys.jsonl"
+  grep -q '"alice"' "$CREG/identity/authorized-keys.jsonl" || fail "alice was not registered in the publication registry"
+  cat > "$CREG/identity/activation-policy.json" <<'JSON'
+{"version":"1","default":"deny","rules":[
+ {"id":"publish-line1","principal":"alice","action":"publish","target":"recipe-publication","kind":"recipe-setpoints","ref":"line1"}]}
+JSON
+  # This checkout is the source repo: RecipePublish refuses a dirty model/recipe-setpoints.yaml and mints defRef from git.
+  java -jar "$GATES_JAR" provenance publish "$(native_path "$(pwd)/$CREG")" "$(native_path "$(pwd)")" \
+    model/recipe-setpoints.yaml line1 1.0.0 --by alice --by-key "$SKEYS_N/alice.key" >>"$SIGNED_DIR/publish.log" 2>&1 \
+    || { cat "$SIGNED_DIR/publish.log"; fail "signed publish of model/recipe-setpoints.yaml failed"; }
+  PUB_DIR="$CREG/recipe/line1/1.0.0"
+  [ -f "$PUB_DIR/recipe-setpoints.yaml" ] && [ -f "$PUB_DIR/manifest.json" ] || fail "no published canonical under $PUB_DIR"
+  [ -f "$PUB_DIR/manifest.dsse.json" ] || fail "no manifest.dsse.json after the signed publish (see $SIGNED_DIR/publish.log)"
+  grep -q "signedBy=alice" "$SIGNED_DIR/publish.log" || fail "the publish did not report signedBy=alice"
+  CANON="$(native_path "$(pwd)/$PUB_DIR/recipe-setpoints.yaml")"   # the twin loads the signed publication
+  export HERMOD_RECIPE_SETPOINTS="$CANON"                            # and so does the API
+  # Command signer: recipe-writer, registered in a copy of bifrost's heimdall/registry (never written in place).
+  cp -r "$BIFROST_DIR/heimdall/registry" "$HREG"; mkdir -p "$HREG/identity"
+  java -jar "$GATES_JAR" identity keygen recipe-writer --out "$SKEYS_N" 2>>"$SIGNED_DIR/publish.log" | head -1 \
+    > "$HREG/identity/authorized-keys.jsonl"
+  grep -q '"recipe-writer"' "$HREG/identity/authorized-keys.jsonl" || fail "recipe-writer was not registered in the edge's trust anchor"
+  [ -f "$SKEYS/recipe-writer.key" ] || fail "keygen wrote no recipe-writer.key"
+  export HERMOD_COMMAND_KEY_FILE="$SKEYS_N/recipe-writer.key"
+  echo "[GATE] signed canonical $(grep -o 'sha256=[0-9a-f]*' "$SIGNED_DIR/publish.log" | head -1) signedBy=alice -> $CANON"
+fi
 
 echo "[GATE] db=$HERMOD_DB_URL ; opcua=$HERMOD_OPCUA_URL ; mqtt=$MQTT_TCP ; group/edge=$HERMOD_EMIT_GROUP/$HERMOD_EMIT_EDGE ; twin=$TWIN_DIR"
 
@@ -279,9 +424,14 @@ fi
 for p in "$PROXY_PORT" 18090 8081; do
   bash -c "echo > /dev/tcp/localhost/$p" >/dev/null 2>&1 && blocked "host port $p is already in use"
 done
-docker compose -f "$BROKER_COMPOSE" up -d >/dev/null 2>&1 || fail "failed to start the broker (broker.yml)"
+docker compose -f "$BROKER_COMPOSE" up -d hivemq-ce >/dev/null 2>&1 || fail "failed to start the broker (broker.yml)"
 wait_tcp localhost "$BROKER_PORT" 60 || { docker compose -f "$BROKER_COMPOSE" logs --tail 40 2>/dev/null || true; fail "broker did not open :$BROKER_PORT"; }
 echo "[GATE] broker up on :$BROKER_PORT"
+if [ "$PROFILE" = signed ]; then
+  docker compose -f "$BROKER_COMPOSE" --profile signed up -d hivemq-cmd >/dev/null 2>&1 || fail "failed to start the command broker (broker.yml hivemq-cmd)"
+  wait_tcp localhost "$CMD_BROKER_PORT" 60 || fail "command broker did not open :$CMD_BROKER_PORT"
+  echo "[GATE] command broker up on :$CMD_BROKER_PORT (signed profile: NCMD to Heimdall)"
+fi
 
 # ---------------------------------------------------------------------------
 echo "[GATE] step 2: start the embedded Milo OPC-UA sim (shared by hermod write + twin read)"
@@ -289,6 +439,20 @@ echo "[GATE] step 2: start the embedded Milo OPC-UA sim (shared by hermod write 
 ./gradlew -q --no-daemon :opcua:runSim >"$SIM_LOG" 2>&1 &
 wait_for_log "$SIM_LOG" "OPC-UA sim listening" 90 || { cat "$SIM_LOG" 2>/dev/null || true; fail "OPC-UA sim did not start"; }
 echo "[GATE] OPC-UA sim listening on $HERMOD_OPCUA_URL"
+
+if [ "$PROFILE" = signed ]; then
+  echo "[GATE] step 2b: start Heimdall (REQUIRE_SIGNED_COMMAND=$HEIMDALL_SIGNED, command policy, NCMD -> the sim)"
+  rm -rf "$LEDGER"; : > "$BRIDGE_LOG"
+  MQTT_URL="tcp://localhost:$CMD_BROKER_PORT" OPCUA_URL="$HERMOD_OPCUA_URL" SPB_GROUP="$HERMOD_SPB_GROUP" SPB_EDGE="$HERMOD_SPB_EDGE" \
+    POLICY_PATH="$(native_path "$(pwd)/$HREG/policy.command.json")" REQUIRE_MATCHING_RULE=on \
+    REGISTRY_PATH="$(native_path "$(pwd)/$HREG")" \
+    CONFORMANCE_PATH="$(native_path "$(pwd)/$HREG/conformance/Line1-Mixer/1.0.0.json")" \
+    COMMAND_LEDGER_PATH="$(native_path "$(pwd)/$LEDGER")" \
+    REQUIRE_SIGNED_COMMAND="$HEIMDALL_SIGNED" REQUIRE_SIGNED_ACTIVATION=off ENFORCEMENT_LOG_ONLY=off HEALTH_PORT=0 \
+    java -jar "$HEIMDALL_JAR" >"$BRIDGE_LOG" 2>&1 &
+  wait_for_log "$BRIDGE_LOG" "\[BRIDGE\] ready" 90 || { tail -40 "$BRIDGE_LOG" 2>/dev/null || true; fail "Heimdall did not reach '[BRIDGE] ready'"; }
+  echo "[GATE] Heimdall ready: $(grep -m1 -oE 'requireSignedCommand=[a-z]+ requireSignedActivation=[a-z]+ logOnly=[a-z]+ requireMatchingRule=[a-z]+' "$BRIDGE_LOG")"
+fi
 
 perturb() {  # $1=nodeId $2=value — out-of-band raw write to the sim (ungoverned drift injection)
   ./gradlew -q --no-daemon :opcua:perturb -Pnode="$1" -Pvalue="$2" >>"$PERTURB_LOG" 2>&1 || fail "perturb $1=$2 failed (see $PERTURB_LOG)"
@@ -325,7 +489,7 @@ start_twin() {  # starts the twin on $TWIN_STATE, appending to $TWIN_LOG (E07 re
 start_twin
 echo "[GATE] twin up on 8081 (drift + hermod subscribe)"
 
-echo "[GATE] step 6: start worker (DIRECT R1 apply — HERMOD_APPLY_MODE=direct) then API (emits NBIRTH)"
+echo "[GATE] step 6: start worker (HERMOD_APPLY_MODE=$HERMOD_APPLY_MODE, profile $PROFILE) then API (emits NBIRTH)"
 : > "$WORKER_LOG"
 HERMOD_WORKER_NAME=emit-w ./gradlew -q --no-daemon :app:run >"$WORKER_LOG" 2>&1 &
 wait_for_log "$WORKER_LOG" "starting; polling" 60 || fail "worker did not reach 'starting; polling'"
@@ -394,6 +558,102 @@ reconcile() {  # $1=reconciliationId $2=proposalRef  (runId == reconciliationId)
     -d "{\"reconciliationId\":\"$1\",\"nodes\":[\"recipe.rpmSetpoint\"],\"source\":\"outbound-emit-gate\",\"proposalRef\":\"$2\"}"
 }
 
+# ---- Signed profile: profile check and Heimdall apply counts -------------------------------------------------------
+ACT_NODE="ns=2;s=Recipe/ApplyRecipe"
+heimdall_applies() { local n; n=$(grep -cF "[BRIDGE] APPLY cmd=$1 ok=true" "$BRIDGE_LOG" 2>/dev/null || true); echo "${n:-0}"; }
+signed_mark() { [ "$PROFILE" = signed ] || return 0; MARK_RPM=$(heimdall_applies "$RPM_NODE"); MARK_ACT=$(heimdall_applies "$ACT_NODE"); }
+signed_applied() {  # $1=label $2=min Rpm writes $3=exact ApplyRecipe calls, applied by Heimdall since signed_mark
+  [ "$PROFILE" = signed ] || return 0
+  local rpm act; rpm=$(( $(heimdall_applies "$RPM_NODE") - MARK_RPM )); act=$(( $(heimdall_applies "$ACT_NODE") - MARK_ACT ))
+  [ "$rpm" -ge "$2" ] || fail "$1 Heimdall applied $rpm Rpm write(s) for this case, expected >= $2 (the saga's writes must go through Heimdall)"
+  [ "$act" = "$3" ] || fail "$1 Heimdall applied $act ApplyRecipe call(s) for this case, expected $3"
+  echo "[GATE] $1 signed: Heimdall applied $rpm Rpm write(s) and $act ApplyRecipe call(s) ([BRIDGE] APPLY ok=true)"
+}
+# Each launched process's own evidence that it runs in the signed profile. Prints one "<setting>: <why>" line per
+# setting that is off (and "[GATE] ..." info lines); prints no setting line when every setting holds. $1=start|end.
+profile_violations() {
+  local phase="$1" n starts req
+  # Heimdall: one launch, still running, ready, enforcing, signed commands required, a matching rule required.
+  [ "$(grep -c '\[BRIDGE\] start group=' "$BRIDGE_LOG" 2>/dev/null || true)" = "1" ] || echo "Heimdall: expected exactly one Heimdall start in $BRIDGE_LOG"
+  { jps -lm 2>/dev/null | grep -qiF "$HEIMDALL_JAR"; } || echo "Heimdall: the Heimdall process is not running"
+  grep -q "\[BRIDGE\] ready" "$BRIDGE_LOG" || echo "Heimdall: never reached ready"
+  { grep -qE "\[BRIDGE\] start group=$HERMOD_SPB_GROUP edge=$HERMOD_SPB_EDGE .*requireSignedCommand=true" "$BRIDGE_LOG" \
+      && grep -q "\[BRIDGE\] REQUIRE_SIGNED_COMMAND on" "$BRIDGE_LOG"; } \
+    || echo "REQUIRE_SIGNED_COMMAND: Heimdall's start line does not show requireSignedCommand=true for $HERMOD_SPB_GROUP/$HERMOD_SPB_EDGE"
+  { grep -qE "\[BRIDGE\] start .*logOnly=false" "$BRIDGE_LOG" && grep -q "\[BRIDGE\] enforcement = enforcing" "$BRIDGE_LOG"; } \
+    || echo "ENFORCEMENT_LOG_ONLY: Heimdall is not enforcing"
+  grep -qE "\[BRIDGE\] start .*requireMatchingRule=true" "$BRIDGE_LOG" || echo "REQUIRE_MATCHING_RULE: Heimdall's start line does not show requireMatchingRule=true"
+  # Worker (the only process with an apply port): ncmd, signing as recipe-writer, signing required.
+  if grep -q "HERMOD_APPLY_MODE=direct" "$WORKER_LOG" || ! grep -q "apply mode: ncmd" "$WORKER_LOG"; then
+    echo "HERMOD_APPLY_MODE: the worker did not start in ncmd mode"
+  fi
+  grep -q "ncmd target spBv1.0/$HERMOD_SPB_GROUP/NCMD/$HERMOD_SPB_EDGE, commands signed as recipe-writer" "$WORKER_LOG" \
+    || echo "HERMOD_COMMAND_PRINCIPAL: the worker does not sign its commands as recipe-writer"
+  grep -qF "ncmd target spBv1.0/$HERMOD_SPB_GROUP/NCMD/$HERMOD_SPB_EDGE, commands signed as recipe-writer (required)" "$WORKER_LOG" \
+    || echo "HERMOD_REQUIRE_SIGNED_COMMANDS: the worker does not require signed commands"
+  # API: every start logged the attestation as required; every reconciliation it accepted was attested by alice.
+  starts=$(( 1 + $(grep -c -- "----- gate: API start" "$API_LOG" 2>/dev/null || true) ))
+  req=$(grep -c "canonical attestation: required" "$API_LOG" 2>/dev/null || true)
+  if [ "${req:-0}" != "$starts" ] || grep -q "canonical attestation: not required" "$API_LOG"; then
+    echo "HERMOD_REQUIRE_ATTESTATION: ${req:-0} of $starts API start(s) logged 'canonical attestation: required'"
+  fi
+  if grep "reconciliation canonical " "$API_LOG" | grep -qv "attested by alice"; then
+    echo "HERMOD_REQUIRE_ATTESTATION: the API accepted a reconciliation canonical not attested by alice"
+  fi
+  if [ "$phase" = end ]; then
+    n=$(grep -c "reconciliation canonical .* attested by alice" "$API_LOG" 2>/dev/null || true)
+    [ "${n:-0}" -ge 4 ] || echo "HERMOD_REQUIRE_ATTESTATION: expected >= 4 reconciliations attested by alice (T1, T2, T4), saw ${n:-0}"
+    # Heimdall's command ledger: something was applied, and every command it received was signed by recipe-writer.
+    "$PY" - "$LEDGER" <<'PY' || echo "REQUIRE_SIGNED_COMMAND: Heimdall's command ledger does not show only recipe-writer-signed commands applied"
+import json, os, sys
+ev = []
+for root, _, files in os.walk(sys.argv[1]):
+    for name in sorted(files):
+        if name.endswith(".jsonl"):
+            for line in open(os.path.join(root, name), encoding="utf-8"):
+                if line.strip():
+                    o = json.loads(line); ev.append(o.get("event", o))
+intents = [e for e in ev if e.get("phase") == "intent"]
+applied = [e for e in ev if e.get("phase") == "outcome" and e.get("outcome") == "applied"]
+subjects = sorted({str(e.get("subject")) for e in intents})
+print("[GATE] Heimdall ledger: %d received, %d applied, subjects %s" % (len(intents), len(applied), subjects))
+sys.exit(0 if applied and subjects == ["recipe-writer"] else 1)
+PY
+  fi
+  # Twin: the canonical it loaded is the signed publication, verified, SIGNED by alice.
+  curl -fsS "$DRIFT" 2>/dev/null | "$PY" -c 'import json, sys
+s = json.load(sys.stdin).get("setpointStatus") or {}
+a = s.get("attestation") or {}
+sys.exit(0 if s.get("provenance") == "VERIFIED" and a.get("state") == "SIGNED" and a.get("publisher") == "alice" else 1)' \
+    || echo "twin attestation: the twin does not report its canonical VERIFIED and SIGNED by alice"
+  # What the gate exported to every process it launched.
+  [ "$HERMOD_APPLY_MODE" = ncmd ] || echo "HERMOD_APPLY_MODE: the gate exported '$HERMOD_APPLY_MODE'"
+  [ "$HERMOD_REQUIRE_ATTESTATION" = 1 ] || echo "HERMOD_REQUIRE_ATTESTATION: the gate exported '$HERMOD_REQUIRE_ATTESTATION'"
+  [ "${HERMOD_REQUIRE_SIGNED_COMMANDS:-}" = true ] || echo "HERMOD_REQUIRE_SIGNED_COMMANDS: the gate exported '${HERMOD_REQUIRE_SIGNED_COMMANDS:-}'"
+  [ "$HEIMDALL_SIGNED" = on ] || echo "REQUIRE_SIGNED_COMMAND: the gate launched Heimdall with '$HEIMDALL_SIGNED'"
+  [ -f "$PUB_DIR/manifest.dsse.json" ] || echo "canonical: the publication has no manifest.dsse.json"
+}
+profile_check() {  # $1=start|end: refuses to go on (FAIL) when any signed setting is off
+  [ "$PROFILE" = signed ] || return 0
+  local out v settings
+  out="$(profile_violations "$1")"
+  printf '%s\n' "$out" | grep '^\[GATE\]' || true
+  v="$(printf '%s\n' "$out" | grep -v '^\[GATE\]' | grep . || true)"
+  if [ -n "$v" ]; then
+    settings="$(printf '%s\n' "$v" | cut -d: -f1 | sort -u | paste -sd, -)"
+    PROFILE_CHECK="REFUSED at $1: $settings"
+    printf '%s\n' "$v" | sed 's/^/[GATE] profile check: /'
+    CUR_CASE=""
+    fail "profile check refused the signed profile at $1 for: $settings"
+  fi
+  if [ "$1" = start ]; then PROFILE_CHECK="PASS at start"; else PROFILE_CHECK="PASS at start and end"; fi
+  echo "[GATE] profile check ($1): PASS - Heimdall REQUIRE_SIGNED_COMMAND on and enforcing, worker ncmd signing as recipe-writer (required), API attestation required, twin SIGNED by alice"
+}
+if [ "$PROFILE" = signed ]; then
+  for _ in $(seq 1 20); do curl -fsS "$DRIFT" 2>/dev/null | grep -q '"attestation"' && break; sleep 2; done
+  profile_check start
+fi
+
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== T1: happy — drift -> reconcile -> approve -> CONFIRMED emitted + twin drift CLEARED ====="
 # CONTROLLER (#4, VERIFIED): the reconcile saga runs interactive=false and its human gate sets node-state
@@ -405,6 +665,7 @@ echo "[GATE] ===== T1: happy — drift -> reconcile -> approve -> CONFIRMED emit
 case_begin gate-T1 "audit CONFIRMED, CONFIRMED emitted, twin drift cleared" "$(sha256sum "$FIX/ot-recipe-stage-activate.json")" approve
 psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows" >/dev/null
 seed_canonical
+signed_mark
 wait_no_drift 10 || { curl -fsS "$DRIFT"; fail "T1 field not clean at baseline"; }
 perturb "$RPM_NODE" 1200
 wait_drift 20 || { tail -20 "$TWIN_LOG"; curl -fsS "$DRIFT"; fail "T1 twin did not report recipe.rpmSetpoint drift (DETECTED)"; }
@@ -420,6 +681,7 @@ curl -fsS "$API/api/runs/$RID1?wait=true" | grep -q '"completed":true' || fail "
 [ "$(aud opcua.call CONFIRMED)" = "1" ] || fail "T1 expected opcua.call CONFIRMED=1, got $(aud opcua.call CONFIRMED)"
 wait_emit "$RID1" CONFIRMED 15 || fail "T1 hermod did not emit a CONFIRMED governance event (governance_event)"
 wait_no_drift 20 || { curl -fsS "$DRIFT"; fail "T1 twin drift not cleared after approve"; }
+signed_applied T1 1 1
 echo "[GATE] T1 OK: audit CONFIRMED, CONFIRMED emitted, twin drift CLEARED (loop closed)"
 case_pass "run $RID1 CONFIRMED, twin drift cleared"
 
@@ -428,6 +690,7 @@ echo "[GATE] ===== T2: veto — reject -> opcua.write RESTORED + RECON_FAILED em
 case_begin gate-T2 "RESTORED, RECON_FAILED emitted, twin RECONCILING_FAILED" "$(sha256sum "$FIX/ot-recipe-stage-activate.json")" reject
 psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows" >/dev/null
 seed_canonical
+signed_mark
 wait_no_drift 10 || { curl -fsS "$DRIFT"; fail "T2 field not clean at baseline"; }
 perturb "$RPM_NODE" 1200
 wait_drift 20 || fail "T2 twin did not report recipe drift"
@@ -444,6 +707,7 @@ wait_emit "$RID2" RECON_FAILED 15 || fail "T2 hermod did not emit a RECON_FAILED
 wait_recon_state RECONCILING_FAILED 25 || { curl -fsS "$DRIFT"; fail "T2 twin HOST did not annotate the finding RECONCILING_FAILED (RECON_FAILED NDATA not received/applied?)"; }
 curl -fsS "$DRIFT" | grep -q "\"runId\":\"$RID2\"" || fail "T2 twin annotation missing provenance runId=$RID2"
 wait_drift 10 || { curl -fsS "$DRIFT"; fail "T2 drift should PERSIST after veto"; }
+signed_applied T2 2 0
 echo "[GATE] T2 OK: veto restored the field; RECON_FAILED emitted AND applied by the twin host (RECONCILING_FAILED, runId=$RID2); drift persists"
 case_pass "run $RID2 RECON_FAILED, twin RECONCILING_FAILED"
 
@@ -471,8 +735,9 @@ echo "[GATE] ===== T4: fail-open — broker DOWN mid-run -> saga still terminal;
 case_begin gate-T4 "saga terminal with the broker down; emit and twin annotation resume" broker-stop approve reject
 psql_q "TRUNCATE fault_inject, target_rows, command_audit, source_rows" >/dev/null
 seed_canonical
+signed_mark
 echo "[GATE] T4 stopping the broker (emit must fail-open, saga unaffected)"
-docker compose -f "$BROKER_COMPOSE" stop >/dev/null 2>&1 || fail "T4 could not stop the broker"
+docker compose -f "$BROKER_COMPOSE" stop hivemq-ce >/dev/null 2>&1 || fail "T4 could not stop the broker"
 sleep 3
 RID4="emit-failopen-$SFX"
 reconcile "$RID4" "t4" >/dev/null || fail "T4 reconcile failed to start (broker down must not block the API)"
@@ -483,7 +748,7 @@ curl -fsS "$API/api/runs/$RID4?wait=true" | grep -q '"completed":true' || fail "
 echo "[GATE] T4 saga reached terminal (CONFIRMED) with the broker DOWN — emit dropped, no saga impact"
 
 echo "[GATE] T4 restarting the broker; expect a fresh veto run's twin annotation to resume"
-docker compose -f "$BROKER_COMPOSE" start >/dev/null 2>&1 || fail "T4 could not restart the broker"
+docker compose -f "$BROKER_COMPOSE" start hivemq-ce >/dev/null 2>&1 || fail "T4 could not restart the broker"
 wait_tcp localhost "$BROKER_PORT" 60 || fail "T4 broker did not reopen :$BROKER_PORT"
 sleep 8   # allow Paho auto-reconnect on the hermod edge AND the twin subscriber (both isAutomaticReconnect)
 # CONTROLLER: T4-resume requires BOTH Paho clients (hermod PahoEdgeNodeTransport + twin HermodSubscribeConfig,
@@ -498,6 +763,7 @@ curl -fsS -X POST "$API/api/runs/$RID4B/reject" >/dev/null || fail "T4 resume re
 curl -fsS "$API/api/runs/$RID4B?wait=true" | grep -q '"completed":false' || fail "T4 resume veto run should compensate"
 wait_emit "$RID4B" RECON_FAILED 15 || fail "T4 resume: hermod did not re-emit after broker restart"
 wait_recon_state RECONCILING_FAILED 30 || { curl -fsS "$DRIFT"; fail "T4 resume: twin annotation did not resume after broker restart (see the CONTROLLER note)"; }
+signed_applied T4 3 1
 echo "[GATE] T4 OK: fail-open under broker outage; emit + twin annotation resume after restart"
 case_pass "runs $RID4 (broker down) and $RID4B (after restart) as expected"
 
@@ -642,7 +908,7 @@ psql_q "TRUNCATE fault_inject" >/dev/null
 # ---------------------------------------------------------------------------------------------------------------
 echo "[GATE] ===== E07: H2-01 redelivery, H2-02 hand-off before published_at, first-store failure ====="
 case_begin E07-H2-01-resend "terminal event stored with the broker down keeps its eventId and body over 2 API restarts and 2 resends; the twin applies it once" conductor broker-stop
-docker compose -f "$BROKER_COMPOSE" stop >/dev/null 2>&1 || fail "could not stop the broker"
+docker compose -f "$BROKER_COMPOSE" stop hivemq-ce >/dev/null 2>&1 || fail "could not stop the broker"
 cstart resend '{"engine":"conductor"}'; WF_S=$RUN_WF; IS=$RUN_EI
 wait_cstatus "$WF_S" '^COMPLETED$' 60 || fail "run $WF_S did not complete"
 wait_terminal "$IS" "$WF_S" || fail "no terminal event stored for $IS while the broker was down"
@@ -650,7 +916,7 @@ EV_S=$(terminal_id "$IS"); SHA_S=$(body_sha "$EV_S")
 [ "$(pub_of "$EV_S")" = "null" ] || fail "event $EV_S was marked published while the broker was down"
 restart_api; sleep 12   # restart 1 with the broker still down; one sweep tries to send and cannot
 [ "$(pub_of "$EV_S")" = "null" ] || fail "event $EV_S marked published with the broker still down"
-docker compose -f "$BROKER_COMPOSE" start >/dev/null 2>&1 || fail "could not start the broker"
+docker compose -f "$BROKER_COMPOSE" start hivemq-ce >/dev/null 2>&1 || fail "could not start the broker"
 wait_tcp localhost "$BROKER_PORT" 60 || fail "broker did not reopen :$BROKER_PORT"
 for _ in $(seq 1 45); do [ "$(pub_of "$EV_S")" != "null" ] && break; sleep 2; done
 [ "$(pub_of "$EV_S")" != "null" ] || fail "event $EV_S was not resent after the broker came back"
@@ -1011,7 +1277,7 @@ case_pass "$(tq "$REPORT/negative-controls.json" '"; ".join("%s: %s" % (c["contr
 
 case_begin E07-T3-replay "a new twin started without a broker on an empty state file recovers from position 0 to the live twin's state" line-1
 kill_jvms_by "ResequenceTwinControlApplication" || true
-docker compose -f "$BROKER_COMPOSE" stop >/dev/null 2>&1 || fail "could not stop the broker"
+docker compose -f "$BROKER_COMPOSE" stop hivemq-ce >/dev/null 2>&1 || fail "could not stop the broker"
 TWIN_STATE="$(native_path "$(pwd)/$RECOVERY_DIR/twin-state-replay-$(date +%s).db")"
 TWIN_MARK=$(( $(wc -l < "$TWIN_LOG") + 1 ))
 echo "----- gate: twin restart without a broker, empty state $(date -u +%H:%M:%S) -----" >> "$TWIN_LOG"
@@ -1039,7 +1305,7 @@ twin_log_since() { tail -n +"$TWIN_MARK" "$TWIN_LOG" > "$WORK/twin_since.log"; g
 case_begin E07-T3-03-reconnect "the twin retries its first connection, subscribes once the broker is up, and applies a new event from MQTT once" broker-start
 twin_log_since -E "hermod governance subscriber (cannot reach|connect to .* failed)" \
   || fail "the twin logged no failed first connection while the broker was down"
-docker compose -f "$BROKER_COMPOSE" start >/dev/null 2>&1 || fail "could not start the broker"
+docker compose -f "$BROKER_COMPOSE" start hivemq-ce >/dev/null 2>&1 || fail "could not start the broker"
 wait_tcp localhost "$BROKER_PORT" 60 || fail "broker did not reopen :$BROKER_PORT"
 for _ in $(seq 1 45); do twin_log_since "hermod NBIRTH received" && break; sleep 2; done
 twin_log_since "hermod governance subscriber connected" || fail "the twin did not connect after the broker came up"
@@ -1125,8 +1391,9 @@ ND_ALL=$(grep -c '^NDATA ' "$CAP" || true); ND_OK=$(grep -cE '^NDATA (RECONCILIN
 case_pass "0 sends, 0 retries, 0 ledger rows for 2 legacy rows; legacy consumer (Governance/LastEventType) parsed $ND_OK/$ND_ALL NDATA"
 
 echo ""
+profile_check end
 write_summary PASS
 "$PY" -c 'import json, sys; s = json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if s["counts"]["FAIL"] == 0 and s["counts"]["BLOCKED"] == 0 else 1)' "$REPORT/summary.json" \
   || { echo "[GATE] FAIL: the summary has cases that did not pass"; exit 1; }
-echo "[GATE] PASS run-outbound-emit-gate.sh"
+echo "[GATE] PASS run-outbound-emit-gate.sh profile=$PROFILE${CONTROL:+ control=$CONTROL}"
 exit 0

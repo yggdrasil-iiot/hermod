@@ -21,6 +21,16 @@ services:
     ports:
       - "${HERMOD_EMIT_BROKER_PORT:-1883}:1883"   # plain MQTT to the host (HERMOD_EMIT_BROKER_PORT moves it off 1883)
 
+  # Command broker of the gate's `signed` profile only (HERMOD_EMIT_GATE_PROFILE=signed): hermod's worker sends
+  # NCMD to Heimdall over it. It is a second broker so that stopping the emit broker above (T4, E07) leaves the
+  # command path up, as it does in the unsigned-direct profile where the worker writes OPC UA directly.
+  hivemq-cmd:
+    image: hivemq/hivemq-ce:latest
+    container_name: hermod-emit-cmd-broker
+    profiles: ["signed"]
+    ports:
+      - "${HERMOD_EMIT_CMD_BROKER_PORT:-1884}:1883"
+
   # --- Lighter substitute (uncomment and comment out hivemq-ce above if desired) ---
   # mosquitto:
   #   image: eclipse-mosquitto:2
