@@ -3,6 +3,13 @@
 # out at a pinned full commit SHA and run as its own process. Besides T1-T5 and H3 it runs the E07 and E08 cases
 # of the Yggdrasil implementation plan. The per-case summary (PASS/FAIL/BLOCKED), versions.json and the logs are
 # uploaded as an artifact.
+#
+# The gate runs once per profile (HERMOD_EMIT_GATE_PROFILE, see the gate's header):
+#   unsigned-direct  direct OPC UA writes and an unsigned canonical (the unsigned exception on).
+#   signed           signed canonical (HERMOD_REQUIRE_ATTESTATION=1, twin SIGNED), NCMD through Heimdall with signed
+#                    commands required. Heimdall and the gates CLI come from a bifrost checkout pinned by full SHA.
+#                    After the run, a negative control (HERMOD_EMIT_GATE_CONTROL=attestation-off) must be refused by
+#                    the profile check for HERMOD_REQUIRE_ATTESTATION.
 name: outbound-emit gate
 
 on:
@@ -12,6 +19,10 @@ on:
         description: resequence-twin-lab commit (full 40-character SHA)
         required: true
         default: f495e1dc483c726a3860166f675d6cb998b8a3e1
+      bifrost_sha:
+        description: bifrost commit for the signed profile (full 40-character SHA)
+        required: true
+        default: 5a6a3577815364e6140ea17066056e7edd751043
   pull_request:
     paths:
       - scripts/run-outbound-emit-gate.sh
@@ -21,6 +32,12 @@ on:
       - authoring-api/src/main/kotlin/yggdrasil/hermod/authoring/ConductorEnginePort.kt
       - authoring-api/src/main/kotlin/yggdrasil/hermod/authoring/emit/**
       - authoring-api/src/main/kotlin/yggdrasil/hermod/authoring/recovery/**
+      - authoring-api/src/main/kotlin/yggdrasil/hermod/authoring/CanonicalConfig.kt
+      - authoring-api/src/main/kotlin/yggdrasil/hermod/authoring/ProvenanceService.kt
+      - authoring-api/src/main/kotlin/yggdrasil/hermod/authoring/PublisherAttestation.kt
+      - authoring-api/src/main/kotlin/yggdrasil/hermod/authoring/RegistryConfig.kt
+      - opcua/src/main/kotlin/yggdrasil/hermod/opcua/ApplyPortFactory.kt
+      - opcua/src/main/kotlin/yggdrasil/hermod/opcua/ncmd/**
       - registry/src/main/kotlin/yggdrasil/hermod/registry/GovernanceEventLedger.kt
       - registry/src/main/kotlin/yggdrasil/hermod/registry/ExecutionLedger.kt
       - conductor-runtime/src/main/kotlin/yggdrasil/hermod/conductor/**
@@ -31,15 +48,23 @@ permissions:
 
 jobs:
   gate:
-    name: outbound-emit gate (E07, E08)
+    name: outbound-emit gate (E07, E08) - ${{ matrix.profile }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [unsigned-direct, signed]
     env:
       TWIN_SHA: ${{ inputs.twin_sha || 'f495e1dc483c726a3860166f675d6cb998b8a3e1' }}
+      BIFROST_SHA: ${{ inputs.bifrost_sha || '5a6a3577815364e6140ea17066056e7edd751043' }}
+      HERMOD_EMIT_GATE_PROFILE: ${{ matrix.profile }}
+      GATE_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.profile }}
     steps:
-      - name: Check the twin pin is a full commit SHA
+      - name: Check the pins are full commit SHAs
         run: |
           echo "$TWIN_SHA" | grep -Eq '^[0-9a-f]{40}$' || { echo "twin_sha must be a full 40-character commit SHA, got '$TWIN_SHA'"; exit 1; }
+          echo "$BIFROST_SHA" | grep -Eq '^[0-9a-f]{40}$' || { echo "bifrost_sha must be a full 40-character commit SHA, got '$BIFROST_SHA'"; exit 1; }
 
       - uses: actions/checkout@v4
         with:
@@ -53,6 +78,17 @@ jobs:
 
       - name: Check the twin checkout is the pinned commit
         run: test "$(git -C twin rev-parse HEAD)" = "$TWIN_SHA"
+
+      - uses: actions/checkout@v4
+        if: matrix.profile == 'signed'
+        with:
+          repository: yggdrasil-iiot/bifrost
+          ref: ${{ env.BIFROST_SHA }}
+          path: bifrost
+
+      - name: Check the bifrost checkout is the pinned commit
+        if: matrix.profile == 'signed'
+        run: test "$(git -C bifrost rev-parse HEAD)" = "$BIFROST_SHA"
 
       - uses: actions/setup-java@v4
         with:
@@ -88,33 +124,58 @@ jobs:
 
       - name: Outbound-emit gate
         working-directory: hermod
+        run: |
+          if [ "$HERMOD_EMIT_GATE_PROFILE" = signed ]; then
+            export BIFROST_DIR="$GITHUB_WORKSPACE/bifrost"
+          else
+            unset BIFROST_SHA
+          fi
+          TWIN_DIR="$GITHUB_WORKSPACE/twin" PYTHON=python bash scripts/run-outbound-emit-gate.sh
+
+      - name: Negative control (signed profile with HERMOD_REQUIRE_ATTESTATION off must be refused)
+        if: matrix.profile == 'signed' && !cancelled()
+        working-directory: hermod
         env:
-          GATE_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
-        run: TWIN_DIR="$GITHUB_WORKSPACE/twin" PYTHON=python bash scripts/run-outbound-emit-gate.sh
+          HERMOD_EMIT_GATE_CONTROL: attestation-off
+          CONTROL_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-signed-control-attestation-off
+        run: |
+          rc=0
+          GATE_RUN_ID="$CONTROL_RUN_ID" BIFROST_DIR="$GITHUB_WORKSPACE/bifrost" TWIN_DIR="$GITHUB_WORKSPACE/twin" PYTHON=python \
+            bash scripts/run-outbound-emit-gate.sh || rc=$?
+          [ "$rc" != 0 ] || { echo "the control exited 0: the profile check did not refuse it"; exit 1; }
+          python - "build/outbound-emit-gate/reports/$CONTROL_RUN_ID/summary.json" <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          s = json.load(open(sys.argv[1], encoding="utf-8"))
+          pc = s.get("profileCheck") or ""
+          print(f"control {s.get('control')}: result={s['result']} profileCheck={pc}")
+          sys.exit(0 if s["result"] != "PASS" and pc.startswith("REFUSED") and "HERMOD_REQUIRE_ATTESTATION" in pc else 1)
+          EOF
 
       - name: Case results
         if: always()
         run: |
-          f=$(ls hermod/build/outbound-emit-gate/reports/*/summary.json 2>/dev/null | head -1)
-          [ -n "$f" ] || { echo "no summary.json was written" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
+          f="hermod/build/outbound-emit-gate/reports/$GATE_RUN_ID/summary.json"
+          [ -f "$f" ] || { echo "no summary.json was written" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
           python - "$f" <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
           import json, sys
           s = json.load(open(sys.argv[1], encoding="utf-8"))
-          print(f"result={s['result']} PASS={s['counts']['PASS']} FAIL={s['counts']['FAIL']} BLOCKED={s['counts']['BLOCKED']}")
+          print(f"profile={s.get('profile')} profileCheck={s.get('profileCheck')} result={s['result']} PASS={s['counts']['PASS']} FAIL={s['counts']['FAIL']} BLOCKED={s['counts']['BLOCKED']}")
           print()
           for c in s["cases"]:
               print(f"- {c['caseId']}: {c['result']} - {c.get('actual') or c.get('skipReason') or ''}")
           EOF
-          cat hermod/build/outbound-emit-gate/reports/*/versions.json | tee -a "$GITHUB_STEP_SUMMARY" || true
+          cat "hermod/build/outbound-emit-gate/reports/$GATE_RUN_ID/versions.json" | tee -a "$GITHUB_STEP_SUMMARY" || true
 
       - name: Upload reports and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: outbound-emit-gate
+          name: outbound-emit-gate-${{ matrix.profile }}
           path: |
             hermod/build/outbound-emit-gate/reports/
             hermod/build/outbound-emit-gate/*.log
             hermod/build/outbound-emit-gate/*.jsonl
             hermod/build/outbound-emit-gate/*.json
+            hermod/build/outbound-emit-gate/signed/*.log
+            hermod/build/outbound-emit-gate/signed/command-ledger/**
           if-no-files-found: warn

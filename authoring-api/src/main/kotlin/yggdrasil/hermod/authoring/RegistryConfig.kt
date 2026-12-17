@@ -60,7 +60,11 @@ class RegistryConfig {
 
     @Bean fun sourceRowSeeder(ds: HikariDataSource): SourceRowSeeder = SourceRowSeeder(ds)
 
-    @Bean fun canonicalConfig(): CanonicalConfig = CanonicalConfig.fromEnv()
+    // The attestation mode is logged once at boot so a gate can check the mode this process actually runs in.
+    @Bean fun canonicalConfig(): CanonicalConfig = CanonicalConfig.fromEnv().also {
+        log.info("canonical attestation: {}", if (it.requireAttestation) "required (an unsigned publication is refused)"
+            else "not required (an unsigned publication is accepted)")
+    }
 
     // Null when no canonical bytes are published (HERMOD_RECIPE_SETPOINTS unset or unreadable): the API still
     // boots and ReconciliationController fail-closes 409 canonical-unresolvable. Bytes that ARE present but
