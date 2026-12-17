@@ -113,22 +113,33 @@ class Proxy:
             f.write(str(port))
         while True:
             client, _ = srv.accept()
-            host, uport = self.upstream.rsplit(":", 1)
-            try:
-                up = socket.create_connection((host, int(uport)))
-            except OSError as e:
-                self.log("UPSTREAM-FAIL %s" % e)
-                client.close()
-                continue
-            with self.lock:
-                self.conns += 1
-                n = self.conns
-            self.log("CONN %d" % n)
-            up_lock = threading.Lock()
-            threading.Thread(target=self.c2b, args=(client, up, up_lock), daemon=True).start()
-            threading.Thread(target=self.b2c, args=(client, up, up_lock), daemon=True).start()
+            # The upstream connect runs off the accept loop, so a connect that hangs while the broker is
+            # starting cannot hold back the other clients' reconnects.
+            threading.Thread(target=self.open, args=(client,), daemon=True).start()
 
-    def c2b(self, client, up, up_lock):
+    def open(self, client):
+        host, uport = self.upstream.rsplit(":", 1)
+        try:
+            up = socket.create_connection((host, int(uport)), timeout=10)
+            up.settimeout(None)
+        except OSError as e:
+            self.log("UPSTREAM-FAIL %s" % e)
+            client.close()
+            return
+        with self.lock:
+            self.conns += 1
+            n = self.conns
+        self.log("CONN %d" % n)
+        up_lock = threading.Lock()
+        threading.Thread(target=self.c2b, args=(client, up, up_lock, n), daemon=True).start()
+        threading.Thread(target=self.b2c, args=(client, up, up_lock, n), daemon=True).start()
+
+    @staticmethod
+    def reason(e):
+        return "error-%s" % (e.errno if getattr(e, "errno", None) is not None else type(e).__name__)
+
+    def c2b(self, client, up, up_lock, n):
+        why = "ended"
         try:
             while True:
                 raw, ptype, flags, body = read_packet(client)
@@ -151,16 +162,22 @@ class Proxy:
                         self.log("%s %s %s" % ("NCMD-DUP" if flags & 0x08 else "NCMD", cmd, topic))
                 with up_lock:
                     up.sendall(raw)
-        except (EOFError, OSError):
-            pass
+        except EOFError:
+            why = "client-eof"
+        except OSError as e:
+            why = self.reason(e)
         finally:
+            # One CLOSE line per direction: which side ended a connection, and when, shows a link that
+            # stayed open on one side after the broker went away.
+            self.log("CLOSE %d c2b %s" % (n, why))
             for s in (client, up):
                 try:
                     s.close()
                 except OSError:
                     pass
 
-    def b2c(self, client, up, up_lock):
+    def b2c(self, client, up, up_lock, n):
+        why = "ended"
         try:
             while True:
                 raw, ptype, flags, body = read_packet(up)
@@ -189,9 +206,12 @@ class Proxy:
                             continue
                         self.log("%s %s %s" % ("RESULT-LATE" if released else "RESULT", cmd, topic))
                 client.sendall(raw)
-        except (EOFError, OSError):
-            pass
+        except EOFError:
+            why = "upstream-eof"
+        except OSError as e:
+            why = self.reason(e)
         finally:
+            self.log("CLOSE %d b2c %s" % (n, why))
             for s in (client, up):
                 try:
                     s.close()
