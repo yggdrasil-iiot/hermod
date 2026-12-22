@@ -18,7 +18,7 @@ on:
       twin_sha:
         description: resequence-twin-lab commit (full 40-character SHA)
         required: true
-        default: f495e1dc483c726a3860166f675d6cb998b8a3e1
+        default: 5f920502894dc00effc7a827d04983e17dd93000
       bifrost_sha:
         description: bifrost commit for the signed profile (full 40-character SHA)
         required: true
@@ -56,7 +56,7 @@ jobs:
       matrix:
         profile: [unsigned-direct, signed]
     env:
-      TWIN_SHA: ${{ inputs.twin_sha || 'f495e1dc483c726a3860166f675d6cb998b8a3e1' }}
+      TWIN_SHA: ${{ inputs.twin_sha || '5f920502894dc00effc7a827d04983e17dd93000' }}
       BIFROST_SHA: ${{ inputs.bifrost_sha || '5a6a3577815364e6140ea17066056e7edd751043' }}
       HERMOD_EMIT_GATE_PROFILE: ${{ matrix.profile }}
       GATE_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.profile }}
