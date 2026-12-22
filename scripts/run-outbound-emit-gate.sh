@@ -908,6 +908,7 @@ psql_q "TRUNCATE fault_inject" >/dev/null
 # ---------------------------------------------------------------------------------------------------------------
 echo "[GATE] ===== E07: H2-01 redelivery, H2-02 hand-off before published_at, first-store failure ====="
 case_begin E07-H2-01-resend "terminal event stored with the broker down keeps its eventId and body over 2 API restarts and 2 resends; the twin applies it once" conductor broker-stop
+RS_MARK=$(( $(wc -l < "$TWIN_LOG") + 1 ))   # twin log lines from here on belong to this case
 docker compose -f "$BROKER_COMPOSE" stop hivemq-ce >/dev/null 2>&1 || fail "could not stop the broker"
 cstart resend '{"engine":"conductor"}'; WF_S=$RUN_WF; IS=$RUN_EI
 wait_cstatus "$WF_S" '^COMPLETED$' 60 || fail "run $WF_S did not complete"
@@ -921,6 +922,13 @@ wait_tcp localhost "$BROKER_PORT" 60 || fail "broker did not reopen :$BROKER_POR
 for _ in $(seq 1 45); do [ "$(pub_of "$EV_S")" != "null" ] && break; sleep 2; done
 [ "$(pub_of "$EV_S")" != "null" ] || fail "event $EV_S was not resent after the broker came back"
 twin_has "$EV_S" 30 || fail "the twin never recorded $EV_S"
+# The twin may have recorded EV_S through H3 recovery while its subscriber was still away: Sparkplug NDATA is QoS 0,
+# so a resend published before the twin resubscribes never reaches it. Resend 2 must find the twin subscribed again.
+for _ in $(seq 1 75); do
+  tail -n +"$RS_MARK" "$TWIN_LOG" | grep -aq "hermod governance subscriber reconnected" && break; sleep 2; done
+tail -n +"$RS_MARK" "$TWIN_LOG" | grep -aq "hermod governance subscriber reconnected" \
+  || fail "the twin did not resubscribe within 150 s after the broker came back"
+twin_json "$WORK/twin_now.json" || fail "could not read the twin state before resend 2"
 DUP0=$(tq "$WORK/twin_now.json" 'd["eventsDuplicate"]')
 # Resend 2 (H2-02): the hand-off happened but published_at was never written (the process died in between).
 psql_q "UPDATE governance_event SET published_at=NULL WHERE event_id='$EV_S'" >/dev/null
