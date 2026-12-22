@@ -73,15 +73,19 @@ fields, with no per-workflow orchestration code. The mapping is:
 | `idempotency` | `IdempotencyStrategy{NONE,KEY_DEDUP,UPSERT,NATURAL}` + `keyExpression` | dedup of input rows before the forward call | `SagaWorkflowImpl.run` (KEY_DEDUP branch) |
 | `compensation` | `Reversibility{REVERSIBLE,MITIGATABLE,IRREVERSIBLE}` + `CompensationKind{STATIC,CONTEXTUAL,NONE}` | which completed nodes are eligible for compensation | `SagaWorkflowImpl` / `CompensationOrder` |
 | `retry` | `RetrySpec(maxAttempts, initialMs, maxMs)` | Temporal `RetryOptions`; Conductor `retryCount` | `SagaWorkflowImpl`, `ConductorBackend.emitTaskDefs` |
-| `human` | `HumanSpec(requireApprovalBefore)` | park before the step for operator approve/reject | `SagaWorkflowImpl` gate; Conductor `WAIT` task |
+| `human` | `HumanSpec(requireApprovalBefore)` | park before the step for operator approve/reject | Temporal `SagaWorkflowImpl` gate; Conductor `WAIT` task before the block's own task |
 | `compensation.reversibility == IRREVERSIBLE` | — | also forces a human gate (cannot undo, so confirm first) | `SagaWorkflowImpl`; `ConductorBackend.needsWait` |
 
 The `actuate` manifest (`blocks/src/main/resources/manifests/actuate.yaml`) is the canonical example:
 `compensation.reversibility: IRREVERSIBLE`, `kind: NONE`, `human.requireApprovalBefore: true`,
 `retry.maxAttempts: 1`, `sideEffects: [ACTUATION]`. The author's workflow never asks for approval;
 the contract does, and both engines honour it: Temporal via the
-`Workflow.await { approved || rejected || aborted }` gate, and Conductor by compiling that node into
-a `WAIT` task (`ConductorBackend.needsWait` → `taskFor`, type `WAIT`, 24h taskdef timeout).
+`Workflow.await { approved || rejected || aborted }` gate before running the step, and Conductor by
+compiling that node into two tasks (`ConductorBackend.needsWait` → `tasksFor`): a `WAIT` task
+named `human-gate` (reference name `<nodeId>__gate`, 24h taskdef timeout) followed by the block's
+own `SIMPLE` task (reference name equal to the node id). On both engines the step runs only after
+approval; a reject fails the run before the step. Previously, Conductor compiled the node into the
+`WAIT` task alone, so an approved run completed without running the block.
 
 ## 4. Engine neutrality — compile once, run on two engines (the headline)
 

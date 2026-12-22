@@ -153,6 +153,11 @@ class ConductorGateCompIT {
             Workflow.WorkflowStatus.COMPLETED, done.status,
             "approved gate must COMPLETE (was ${done.status}; reason=${done.reasonForIncompletion})"
         )
+        // the gated block itself ran, after its gate (the gate does not replace the step)
+        val gateAt = done.tasks.indexOfFirst { it.taskType == "WAIT" }
+        val actuateAt = done.tasks.indexOfFirst { it.taskType == "actuate" }
+        assertTrue(actuateAt > gateAt && gateAt >= 0, "actuate must run after its gate (tasks ${done.tasks.map { it.taskType }})")
+        assertEquals(Task.Status.COMPLETED, done.tasks[actuateAt].status, "the approved actuate task must COMPLETE")
     }
 
     // ---- 2. REJECT -> COMPENSATION ----------------------------------------------------------------------
@@ -180,6 +185,7 @@ class ConductorGateCompIT {
             Workflow.WorkflowStatus.FAILED, mainFailed.status,
             "rejected main workflow must be FAILED (was ${mainFailed.status}; reason=${mainFailed.reasonForIncompletion})"
         )
+        assertTrue(mainFailed.tasks.none { it.taskType == "actuate" }, "a rejected gate must not run actuate")
 
         // R-3: the compensation run is located by the FAILED workflow id that Conductor injects as input.workflowId.
         val comp = starter.awaitCompensationTerminal(workflowId, "it-gate-compensation", timeoutMs = 120_000)

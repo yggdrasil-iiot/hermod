@@ -52,12 +52,12 @@ object ConductorBackend {
         for (lvl in byLevel.keys.sorted()) {
             val group = byLevel.getValue(lvl)
             if (group.size == 1) {
-                out += taskFor(group[0])
+                out += tasksFor(group[0])
             } else {
                 out += ConductorTask(
                     name = "fork", taskReferenceName = "fork_L$lvl", type = "FORK_JOIN",
                     inputParameters = emptyMap(),
-                    forkTasks = group.map { listOf(taskFor(it)) },
+                    forkTasks = group.map { tasksFor(it) },
                 )
                 out += ConductorTask(
                     name = "join", taskReferenceName = "join_L$lvl", type = "JOIN",
@@ -69,13 +69,36 @@ object ConductorBackend {
         return out
     }
 
-    /** Single source of truth: a block becomes a Conductor WAIT task (no worker) when it gates a human
-     *  or is IRREVERSIBLE. Shared by [taskFor] (task type) and [emitTaskDefs] (24h timeout) so they never drift. */
+    /** A block is gated (an operator approves before it runs) when it asks for approval or is IRREVERSIBLE. */
     private fun needsWait(c: BlockContract) = c.human.requireApprovalBefore ||
         c.compensation.reversibility == Reversibility.IRREVERSIBLE
 
+    /** The task type of the human gate in front of a gated block; its taskdef carries the 24h approval window. */
+    const val GATE_TASK = "human-gate"
+
+    /** Reference name of the gate in front of node [nodeId]; the block's own task keeps the node id. */
+    fun gateRef(nodeId: String) = "${nodeId}__gate"
+
+    /**
+     * The tasks of one node. A gated block is a WAIT task (the gate, no worker) followed by the block's own
+     * SIMPLE task, as on Temporal: the operator approves, then the block runs. The block's task keeps the node id
+     * as its reference name, so wiring from downstream nodes still reads its output.
+     */
+    private fun tasksFor(n: IrNode): List<ConductorTask> {
+        val block = taskFor(n)
+        if (!needsWait(n.contract)) return listOf(block)
+        val gate = ConductorTask(
+            name = GATE_TASK, taskReferenceName = gateRef(n.nodeId), type = "WAIT",
+            inputParameters = mapOf(
+                "_pinnedVersion" to n.contract.version,
+                "_nodeId" to n.nodeId,
+                "_gateFor" to n.contract.id,
+            ),
+        )
+        return listOf(gate, block)
+    }
+
     private fun taskFor(n: IrNode): ConductorTask {
-        val needsWait = needsWait(n.contract)
         val wired = n.inputs.associate { w ->
             w.inputName to when (val s = w.source) {
                 is IrSource.NodeOutput -> "\${${s.nodeId}.output.${s.outputName}}"
@@ -90,7 +113,7 @@ object ConductorBackend {
         return ConductorTask(
             name = n.contract.id,
             taskReferenceName = n.nodeId,
-            type = if (needsWait) "WAIT" else "SIMPLE",
+            type = "SIMPLE",
             // `_failAtBlockId` forwards the workflow's start-input fault-injection key into every task so a
             // test can fail a specific block mid-flight (ForwardWorker reads it). Harmless in production: when
             // the start input omits the key, Conductor resolves the reference to null and the worker no-ops it.
@@ -140,27 +163,28 @@ object ConductorBackend {
     val HOLDABLE_BLOCKS = setOf("opcua.write", "opcua.call")
 
     fun emitTaskDefs(ir: WorkflowIR): String {
-        // WAIT-type tasks (human gate / IRREVERSIBLE) do not have a worker — their Conductor timeout
-        // is the window for a human to approve or reject. Use 86400s (24h) so the gate is not
-        // falsely timed-out during tests or low-traffic periods. The block's own timeoutMs is a
-        // worker-processing SLA and must NOT be applied to WAIT tasks. (needsWait shared with taskFor.)
-        // floor 2s so responseTimeoutSeconds (= timeoutSeconds-1) stays strictly in (0, timeoutSeconds)
-        fun timeoutSec(c: BlockContract): Long = if (needsWait(c)) 86400L else (c.timeoutMs / 1000).coerceAtLeast(2)
+        // A block's task runs on a worker: its timeoutMs is the worker-processing SLA, floor 2s so
+        // responseTimeoutSeconds (= timeoutSeconds-1) stays strictly in (0, timeoutSeconds). The gate in front of a
+        // gated block has no worker; its timeout is the window for a human to approve or reject, 86400s (24h) so
+        // the gate is not falsely timed out during tests or low-traffic periods.
+        fun timeoutSec(c: BlockContract): Long = (c.timeoutMs / 1000).coerceAtLeast(2)
 
         // Group by blockId (Conductor task type is version-agnostic). v0.2d I-3: with a real DAG the same
         // blockId can appear on multiple nodes; FAIL LOUD if they disagree on the taskdef-shaping dims
-        // (retryCount, timeoutSeconds, needsWait) instead of silently last-wins picking one.
+        // (retryCount, timeoutSeconds) instead of silently last-wins picking one.
         val forward = ir.nodes.groupBy { it.contract.id }.map { (id, nodes) ->
-            val dims = nodes.map { Triple(it.contract.retry.maxAttempts, timeoutSec(it.contract), needsWait(it.contract)) }.toSet()
+            val dims = nodes.map { Pair(it.contract.retry.maxAttempts, timeoutSec(it.contract)) }.toSet()
             require(dims.size == 1) {
-                "taskdef conflict for blockId '$id': nodes ${nodes.map { it.nodeId }} disagree on (retryCount,timeoutSeconds,needsWait)=$dims"
+                "taskdef conflict for blockId '$id': nodes ${nodes.map { it.nodeId }} disagree on (retryCount,timeoutSeconds)=$dims"
             }
             val c = nodes.first().contract
             ConductorTaskDef(name = id, retryCount = c.retry.maxAttempts, timeoutSeconds = timeoutSec(c),
                 timeoutPolicy = if (id in HOLDABLE_BLOCKS) "ALERT_ONLY" else "TIME_OUT_WF")
         }
+        val gate = if (ir.nodes.any { needsWait(it.contract) })
+            listOf(ConductorTaskDef(name = GATE_TASK, retryCount = 0, timeoutSeconds = 86400L)) else emptyList()
         val compensate = ConductorTaskDef(name = "compensate", retryCount = 0, timeoutSeconds = 30)
-        val all = (forward + compensate).sortedBy { it.name }   // deterministic
+        val all = (forward + gate + compensate).sortedBy { it.name }   // deterministic
         return mapper.writeValueAsString(all)
     }
 
