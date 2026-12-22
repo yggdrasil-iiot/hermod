@@ -47,6 +47,12 @@
 #        run has one unresolved attempt, no further NCMD and no compensation. Then the held answer is delivered late,
 #        the ledger and the device are read, the attempt is resolved APPLIED and only that run goes on.
 #        .../control-other-run: resolving the other run's applied attempt is refused 409 not-unconfirmed.
+#   H1-03/conductor-write, H1-03/conductor-call (and their control-other-run)  the same checks on the Conductor engine:
+#        the runs start through POST /api/workflows/ot-recipe-stage-activate/1.0.0/run with engine conductor
+#        (reconciliations start Temporal runs only), the Conductor worker (:conductor-runtime:run, signed, through the
+#        relay) is the one restarted, and a held step is seen as its node RUNNING while the worker logs
+#        `[conductor] hold <block>` (the task stays IN_PROGRESS, docs/usage.md). Conductor must answer on
+#        $CONDUCTOR_BASE (default http://localhost:18088), or these cases are BLOCKED.
 #   R2-T1, R2-T1b, R2-T2, R2-T4, R2-T5  the earlier R2 checks (happy path, repeated activate, veto, above-max, bridge
 #        down). R2-T3, T6, T7 and T8 are now B1-03/unregistered-command, /unsigned, /unknown-principal, /other-topic.
 #   E05/applier-count  for every NCMD Hermod sent: sent once, applied at most once, and Hermod's state (APPLIED, REFUSED,
@@ -62,8 +68,7 @@
 # identity/authorized-keys.jsonl registers recipe-writer, keyed with Bifrost's own `identity keygen`. hermod signs
 # every write and call as recipe-writer. Keys are generated per run under build/ and deleted at exit.
 #
-# Not covered here: the Conductor engine for H1-03 (this gate runs the Temporal saga only) and Heimdall's governed
-# Method path (op=method), which Hermod does not send.
+# Not covered here: Heimdall's governed Method path (op=method), which Hermod does not send.
 #
 # Run from the hermod repo root with the stack up + a bifrost checkout (Maven builds the Heimdall and gates jars):
 #   docker compose up -d postgres temporal conductor && bash scripts/init-db.sh
@@ -94,6 +99,10 @@ export HERMOD_MQTT_URL="tcp://localhost:$PROXY_PORT"   # Hermod's worker goes th
 export HERMOD_SPB_GROUP="${HERMOD_SPB_GROUP:-Bifrost:Line1}"
 export HERMOD_SPB_EDGE="${HERMOD_SPB_EDGE:-recipe-edge-cmd}"
 export HERMOD_REQUIRE_SIGNED_COMMANDS=true
+CSERVER="${CONDUCTOR_BASE:-http://localhost:18088}"
+export HERMOD_CONDUCTOR_URL="$CSERVER/api"     # the API starts and reads Conductor runs here (H1-03/conductor-*)
+export CONDUCTOR_SERVER_URL="$CSERVER/api"     # the Conductor worker polls here
+CWORKER_MAIN="yggdrasil.hermod.conductor.ConductorWorkerMainKt"
 
 FIX="scripts/fixtures/compose"
 API="http://localhost:18090"
@@ -147,6 +156,10 @@ H1-03/temporal-write
 H1-03/temporal-write/control-other-run
 H1-03/temporal-call
 H1-03/temporal-call/control-other-run
+H1-03/conductor-write
+H1-03/conductor-write/control-other-run
+H1-03/conductor-call
+H1-03/conductor-call/control-other-run
 R2-T5
 E05/applier-count
 IDS
@@ -195,7 +208,7 @@ kill_bridge() {
 }
 kill_proxy() { [ -f "$PXDIR/pid" ] && kill_pid_tree "$(cat "$PXDIR/pid")"; rm -f "$PXDIR/pid"; }
 cleanup() {
-  kill_jvms_by "yggdrasil.hermod.authoring.AuthoringApplicationKt" || true; kill_jvms_by "yggdrasil.hermod.app.WorkerKt" || true; kill_jvms_by "yggdrasil.hermod.opcua.SimMainKt" || true; kill_bridge || true
+  kill_jvms_by "yggdrasil.hermod.authoring.AuthoringApplicationKt" || true; kill_jvms_by "yggdrasil.hermod.app.WorkerKt" || true; kill_jvms_by "$CWORKER_MAIN" || true; kill_jvms_by "yggdrasil.hermod.opcua.SimMainKt" || true; kill_bridge || true
   kill_proxy || true
   [ -n "${BIFROST_COMPOSE_STARTED:-}" ] && docker compose -f "$BIFROST_COMPOSE" stop hivemq-ce >/dev/null 2>&1 || true
   # temporary private keys are per run and never kept
@@ -574,7 +587,7 @@ pcount() { e05 count --events "$EVENTS" "$@"; }   # --kind CONN|NCMD|RESULT|HOLD
 
 # ---------------------------------------------------------------------------
 echo "[GATE] step 7: build the worker + API"
-./gradlew -q --no-daemon :app:build -x test :authoring-api:build -x test >/dev/null
+./gradlew -q --no-daemon :app:build -x test :authoring-api:build -x test :conductor-runtime:build -x test >/dev/null
 
 echo "[GATE] ===== H1-01: half or missing signer settings stop the worker before any MQTT connection ====="
 worker_try() {  # name log VAR=value... : a worker with no signer settings except the ones named
@@ -805,14 +818,65 @@ c_h1_02() {
 run_case H1-02/signed-profile "principal + key file + HERMOD_REQUIRE_SIGNED_COMMANDS: B1-02 and B1-03 pass against this worker" c_h1_02
 
 # ---------------------------------------------------------------------------
-echo "[GATE] ===== H1-03: answer lost right after apply, worker restart, late answer, resolution (Temporal) ====="
+echo "[GATE] ===== H1-03: answer lost right after apply, worker restart, late answer, resolution (Temporal, Conductor) ====="
+# The same case on both engines. Temporal: the reconciliation endpoint starts the saga and a held step reports node
+# state HELD. Conductor: the run API starts it with engine conductor (reconciliations start Temporal runs only); a held
+# task stays IN_PROGRESS, so its node reads RUNNING and the worker logs "[conductor] hold <block>" each time Conductor
+# hands the task back.
+CWORKER_N=0
+start_cworker() {
+  CWORKER_N=$((CWORKER_N + 1)); CWORKER_LOG="$WORK/conductor-worker-$CWORKER_N.log"; : > "$CWORKER_LOG"
+  HERMOD_WORKER_NAME=r2ncmd-cw HERMOD_COMMAND_PRINCIPAL=recipe-writer HERMOD_COMMAND_KEY_FILE="$SIGN_KEY" \
+    ./gradlew -q --no-daemon :conductor-runtime:run >"$CWORKER_LOG" 2>&1 &
+  wait_for_log "$CWORKER_LOG" "conductor workers polling" 90
+}
+h103_start() {  # engine label -> H103_RUN
+  H103_RUN=""
+  if [ "$1" = temporal ]; then
+    reconcile "e05-h103-$2" "h103-$2" >/dev/null || return 1
+    H103_RUN="e05-h103-$2"
+  else
+    local out="$WORK/h103-$2-start.json" code
+    code="$(curl -s -o "$out" -w '%{http_code}' -X POST "$API/api/workflows/ot-recipe-stage-activate/1.0.0/run" \
+      -H "Idempotency-Key: gate-$(date +%s%N)-$RANDOM" -H 'Content-Type: application/json' -d '{"engine":"conductor"}')"
+    [ "$code" = 200 ] || return 1
+    H103_RUN="$(jq_py 'd["runId"]' < "$out")"
+    [ -n "$H103_RUN" ]
+  fi
+}
+h103_held() {  # engine run step block -> 0 once the step holds
+  if [ "$1" = temporal ]; then wait_node "$2" "$3" HELD 150; return; fi
+  local i
+  for i in $(seq 1 150); do
+    curl -fsS "$API/api/runs/$2/nodes" 2>/dev/null | grep -q "\"$3\":\"RUNNING\"" && grep -qF "[conductor] hold $4" "$CWORKER_LOG" && return 0
+    sleep 2
+  done
+  return 1
+}
+h103_restart() {  # engine: restart the worker that runs this engine's tasks
+  if [ "$1" = temporal ]; then kill_jvms_by "yggdrasil.hermod.app.WorkerKt"; sleep 2; start_worker
+  else kill_jvms_by "$CWORKER_MAIN"; sleep 2; start_cworker; fi
+}
+h103_end() {  # engine run: a run left held would keep its execution open; end it so the next variant starts clean
+  [ -n "$2" ] || return 0
+  if [ "$1" = temporal ]; then
+    docker compose exec -T temporal temporal workflow terminate --address temporal:7233 --workflow-id "$2" --reason e05-cleanup >/dev/null 2>&1 || true
+  else
+    curl -s -o /dev/null -X DELETE "$CSERVER/api/workflow/$2?reason=e05-cleanup" || true
+  fi
+}
 unconfirmed_ids() { curl -fsS "$API/api/commands/unconfirmed" | jq_py '" ".join(sorted(x["cmdId"] + "@" + x["executionInstanceId"] for x in d))'; }
-c_h1_03() {  # write|call
-  local v="$1" ra="e05-h103-$1-a" rb="e05-h103-$1-b" step held i
-  [ "$v" = write ] && step=stageRecipe || step=activateRecipe
+c_h1_03() {  # write|call temporal|conductor
+  local v="$1" eng="$2" lp ra rb step block held i
+  if [ "$v" = write ]; then step=stageRecipe; block=opcua.write; else step=activateRecipe; block=opcua.call; fi
+  if [ "$eng" = temporal ]; then lp="$v"; else lp="conductor-$v"; fi
+  # A Conductor run reads the desired value the Temporal reconciliations staged in source_rows (it stages none itself).
+  [ "$eng" = temporal ] || [ -n "$(psql_rows "SELECT val FROM source_rows WHERE id='recipe.rpmSetpoint'")" ] \
+    || no "no desired value staged for recipe.rpmSetpoint (the Temporal reconciliations stage it)" || return 1
   # run A: same target and value, answered normally
   perturb "$RPM_NODE" 1490
-  reconcile "$ra" "h103-$v-a" >/dev/null || no "run A did not start" || return 1
+  h103_start "$eng" "$lp-a" || no "run A did not start" || return 1
+  ra="$H103_RUN"
   wait_node "$ra" activateRecipe AWAITING_APPROVAL || no "run A never reached the gate" || return 1
   curl -fsS -X POST "$API/api/runs/$ra/approve" >/dev/null || no "run A approve failed" || return 1
   completed "$ra" | grep -q '"completed":true' || no "run A did not complete" || return 1
@@ -824,9 +888,11 @@ c_h1_03() {  # write|call
   rm -f "$PXDIR/held-last"
   if [ "$v" = write ]; then
     : > "$PXDIR/arm"
-    reconcile "$rb" "h103-$v-b" >/dev/null || no "run B did not start" || return 1
+    h103_start "$eng" "$lp-b" || no "run B did not start" || return 1
+    rb="$H103_RUN"; H103_RB="$rb"
   else
-    reconcile "$rb" "h103-$v-b" >/dev/null || no "run B did not start" || return 1
+    h103_start "$eng" "$lp-b" || no "run B did not start" || return 1
+    rb="$H103_RUN"; H103_RB="$rb"
     wait_node "$rb" activateRecipe AWAITING_APPROVAL || no "run B never reached the gate" || return 1
     : > "$PXDIR/arm"
     curl -fsS -X POST "$API/api/runs/$rb/approve" >/dev/null || no "run B approve failed" || return 1
@@ -838,7 +904,7 @@ c_h1_03() {  # write|call
   for i in $(seq 1 30); do [ "$(pcount --kind HOLD --uuid "$held")" -ge 1 ] && break; sleep 1; done
   [ "$(pcount --kind HOLD --uuid "$held")" -ge 1 ] || no "the answer for $held was not held" || return 1
   # The step holds once the call deadline (15 s + 30 s) or the write deadline (15 s) passes without an answer.
-  wait_node "$rb" "$step" HELD 150 || no "run B's $step did not hold" || return 1
+  h103_held "$eng" "$rb" "$step" "$block" || no "run B's $step did not hold" || return 1
   local execb; execb="$(exec_of "$rb")"
   # before the restart
   [ "$(attempts_of "$rb" "$v" | head -1 | cut -d'|' -f1-2)" = "$held|UNCONFIRMED" ] || no "run B's attempt is not $held UNCONFIRMED" || return 1
@@ -849,8 +915,7 @@ c_h1_03() {  # write|call
   local aud0 mark li0 n1 i2
   aud0="$(psql_q "SELECT count(*) FROM command_audit WHERE run_id='$rb' AND outcome='UNCONFIRMED'")"
   mark="$(wc -l < "$EVENTS")"; li0="$(e05 ledger --dir "$LEDGER" --field intents)"
-  kill_jvms_by "yggdrasil.hermod.app.WorkerKt"; sleep 2
-  start_worker || no "the worker did not restart" || return 1
+  h103_restart "$eng" || no "the worker did not restart" || return 1
   for i in $(seq 1 60); do
     n1="$(psql_q "SELECT count(*) FROM command_audit WHERE run_id='$rb' AND outcome='UNCONFIRMED'")"
     [ "$n1" -gt "$aud0" ] && break; sleep 2
@@ -903,17 +968,40 @@ c_h1_03_control() {
   ACTUAL="POST /api/commands/<run A cmdId>/resolution -> $H103_OTHER_CODE $H103_OTHER_BODY"
   [ "$H103_OTHER_CODE" = 409 ] && echo "$H103_OTHER_BODY" | grep -q not-unconfirmed || no "resolving the other run's applied attempt was not refused 409 not-unconfirmed" || return 1
 }
-for v in write call; do
-  H103_OTHER_CODE=""; H103_OTHER_BODY=""
-  run_case "H1-03/temporal-$v" "two runs, same target/value, run B's $v answer held: applied once each, only B unresolved (1), 0 sends and 0 compensation across a worker restart; late answer + ledger + device -> only B resolved and completes" c_h1_03 "$v"
-  if [ -n "$H103_OTHER_CODE" ]; then
-    run_case "H1-03/temporal-$v/control-other-run" "control: resolving run A's applied $v is refused 409 not-unconfirmed" c_h1_03_control
-  else
-    block_case "H1-03/temporal-$v/control-other-run" "control: 409 not-unconfirmed" "H1-03/temporal-$v stopped before the resolution step"
-  fi
-  # a run left held would keep its execution open; end it so the next variant starts clean
-  docker compose exec -T temporal temporal workflow terminate --address temporal:7233 --workflow-id "e05-h103-$v-b" --reason e05-cleanup >/dev/null 2>&1 || true
-done
+h103_cases() {  # engine label
+  local eng="$1" name="$2" v
+  for v in write call; do
+    H103_OTHER_CODE=""; H103_OTHER_BODY=""; H103_RB=""
+    run_case "H1-03/$eng-$v" "$name: two runs, same target/value, run B's $v answer held: applied once each, only B unresolved (1), 0 sends and 0 compensation across a worker restart; late answer + ledger + device -> only B resolved and completes" c_h1_03 "$v" "$eng"
+    if [ -n "$H103_OTHER_CODE" ]; then
+      run_case "H1-03/$eng-$v/control-other-run" "control: resolving run A's applied $v is refused 409 not-unconfirmed" c_h1_03_control
+    else
+      block_case "H1-03/$eng-$v/control-other-run" "control: 409 not-unconfirmed" "H1-03/$eng-$v stopped before the resolution step"
+    fi
+    h103_end "$eng" "$H103_RB"
+  done
+}
+h103_cases temporal Temporal
+CONDUCTOR_DOWN=""
+if ! curl -fs --max-time 10 "$CSERVER/health" 2>/dev/null | grep -q '"healthy":true'; then
+  CONDUCTOR_DOWN="Conductor is not healthy at $CSERVER/health (docker compose up -d conductor)"
+elif ! start_cworker; then
+  CONDUCTOR_DOWN="the Conductor worker did not reach 'conductor workers polling' (see $CWORKER_LOG)"
+elif ! grep -q "commands signed as recipe-writer (required)" "$CWORKER_LOG"; then
+  CONDUCTOR_DOWN="the Conductor worker did not report the signed-command profile"
+fi
+if [ -z "$CONDUCTOR_DOWN" ]; then
+  echo "[GATE] Conductor worker up (ncmd apply mode, signed, via the relay)"
+  h103_cases conductor Conductor
+else
+  echo "[GATE] H1-03 on Conductor not run: $CONDUCTOR_DOWN"
+  for v in write call; do
+    block_case "H1-03/conductor-$v" "Conductor: the H1-03 checks" "$CONDUCTOR_DOWN"
+    block_case "H1-03/conductor-$v/control-other-run" "control: 409 not-unconfirmed" "$CONDUCTOR_DOWN"
+  done
+fi
+# The later cases count the relay's traffic; no Conductor worker stays on it.
+kill_jvms_by "$CWORKER_MAIN" || true
 
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== R2-T5: fail-closed - bridge down -> hermod ncmd write unanswered -> no completion ====="
