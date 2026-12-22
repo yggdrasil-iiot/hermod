@@ -122,6 +122,30 @@ class GovernanceRecoveryTest {
         assertEquals(3L to "RECON_FAILED", rpm["position"].asLong() to rpm["type"].asText())
     }
 
+    /** A terminal event of [generation] for the rpm key at [pos]; the generation is in the row and in the body. */
+    private fun generationEvent(pos: Long, generation: Long?, type: String) =
+        Stored("evt-line-1-$pos", "line-1", pos, "inst-g$generation", "wf-g$generation", generation, type,
+            if (type == "RECONCILING") 1 else 2, pos * 10,
+            """{"type":"$type","position":$pos""" + (generation?.let { ""","runGeneration":$it""" } ?: "") +
+                ""","nodes":[{"logicalKey":"recipe.rpmSetpoint"}]}""", null)
+
+    private fun snapshotOf(vararg rows: Stored): Pair<Long?, String> {
+        @Suppress("UNCHECKED_CAST") val keys = body(recovery(rows.toList()).snapshot(auth1, "line-1"))["keys"] as List<Map<String, Any?>>
+        val e = keys.single()["event"] as JsonNode
+        return e["runGeneration"]?.asLong() to e["type"].asText()
+    }
+
+    @Test fun `the snapshot keeps the larger run generation of a key, whichever was stored last`() {
+        assertEquals(2L to "CONFIRMED", snapshotOf(generationEvent(1, 1, "RECON_FAILED"), generationEvent(2, 2, "CONFIRMED")))
+        // the older execution's terminal event is stored after the newer one's: it does not replace it
+        assertEquals(2L to "CONFIRMED", snapshotOf(generationEvent(1, 2, "CONFIRMED"), generationEvent(2, 1, "RECON_FAILED")))
+        // within one generation the later position still wins
+        assertEquals(2L to "RECON_FAILED", snapshotOf(generationEvent(1, 2, "CONFIRMED"), generationEvent(2, 2, "RECON_FAILED")))
+        // an event with a generation is never replaced by one without; one without is replaced by one with
+        assertEquals(1L to "CONFIRMED", snapshotOf(generationEvent(1, 1, "CONFIRMED"), generationEvent(2, null, "RECON_FAILED")))
+        assertEquals(1L to "CONFIRMED", snapshotOf(generationEvent(1, null, "RECON_FAILED"), generationEvent(2, 1, "CONFIRMED")))
+    }
+
     @Test fun `H3-04 a GET only reads the ledger`() {
         val ledger = FakeLedger(listOf(event("line-1", 1)))
         val rec = GovernanceRecovery(tokens, line1, ledger)

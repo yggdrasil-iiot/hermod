@@ -41,20 +41,27 @@ class GovernanceRecovery(
     /**
      * The latest terminal event of every logical key of the stream, and the position the snapshot was read at. Built
      * from one repeatable-read snapshot of the ledger, so an event committed meanwhile is either in it or after it.
+     *
+     * "Latest" is the consumer rule of R01: per key the larger run generation wins, whatever the positions, and only
+     * between equal generations does the later position win. An event with a generation is never replaced by one
+     * without. So a late terminal event of an older execution does not hide the newer execution's outcome.
      */
     fun snapshot(authorization: String?, streamId: String?): Reply {
         val reader = when (val g = gate(authorization)) { is Reply -> return g; else -> g as RecoveryTokens.Entry }
         streamCheck(reader, streamId)?.let { return it }
         val snap = ledger.terminalSnapshot(streamId!!)
-        val latest = sortedMapOf<String, Map<String, Any?>>()
-        for (e in snap.terminals) {                                     // position order: a later event wins its keys
+        val latest = sortedMapOf<String, Pair<Long?, Map<String, Any?>>>()
+        for (e in snap.terminals) {                                     // position order: a later event wins ties
             val event = json.readTree(e.eventJson)
+            val generation = e.runGeneration ?: event.path("runGeneration").takeIf { it.isIntegralNumber }?.asLong()
             for (node in event.path("nodes")) {
                 val key = node.path("logicalKey").asText("").ifEmpty { null } ?: continue
-                latest[key] = linkedMapOf("logicalKey" to key, "node" to node, "event" to event)
+                val held = latest[key]?.first
+                if (held != null && (generation == null || generation < held)) continue
+                latest[key] = generation to linkedMapOf("logicalKey" to key, "node" to node, "event" to event)
             }
         }
-        return Reply(200, linkedMapOf("stream" to streamId, "position" to snap.position, "keys" to latest.values.toList()))
+        return Reply(200, linkedMapOf("stream" to streamId, "position" to snap.position, "keys" to latest.values.map { it.second }))
     }
 
     /** The token's entry, or the refusal: 404 when disabled, 401 without a valid bearer token. */
