@@ -27,7 +27,7 @@ R01 (`r01-execution-instance.md`) left auth and per-stream permissions for the r
   - Response: `{"stream": "...", "events": [ ... ], "nextPosition": <position of the last returned event, or the request's after when the page is empty>, "hasMore": <true when the page is full and more events exist>}`.
   - Each event is the stored event body as sent on MQTT (the `GovernanceEvent` JSON in the `governance_event` ledger), including `schemaVersion`, `eventId`, `position`, `executionInstanceId`, `runId`, `runGeneration`, `eventSequence`, `atMillis` (`occurredAt`), `type`, `status`, `compOutcome`, and `nodes`. `compOutcome` is returned as stored; nothing is synthesized for an event that does not carry it.
 - `GET /api/governance/snapshot?stream=<id>`:
-  - Returns the latest terminal event per logical key of the stream and `"position"`, the stream position the snapshot was read at.
+  - Returns the latest terminal event per logical key of the stream and `"position"`, the stream position the snapshot was read at. Per the consumer rule (R01 Consumers), "latest" means the event with the largest `runGeneration` for that key regardless of its `position`; the larger `position` wins only between equal generations, and an event with `runGeneration` is never replaced by one without `runGeneration`.
   - The snapshot and `position` come from one repeatable-read transaction, so an event committed during the read is either in the snapshot (position at or below the returned `position`) or on the next events page (position above it).
 - Events without a stream (scope `"-"`, runs before a stream registry entry) are not served by stream; they are not part of any stream's recovery.
 - Reads only: a `GET` never starts a workflow, never calls a device, and never sends MQTT.
