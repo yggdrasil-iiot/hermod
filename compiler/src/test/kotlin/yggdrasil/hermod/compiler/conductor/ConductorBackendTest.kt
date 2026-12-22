@@ -31,10 +31,15 @@ class ConductorBackendTest {
         val json = ConductorBackend.emit(ir)
         val cwf: ConductorWorkflowDef = mapper.readValue(json)
         assertEquals("demo", cwf.name); assertEquals(1, cwf.version)
-        assertEquals(3, cwf.tasks.size)
-        assertEquals(listOf("s0","s1","s2"), cwf.tasks.map { it.taskReferenceName })
-        assertEquals("WAIT", cwf.tasks[2].type)
+        // the IRREVERSIBLE actuate is a gate (WAIT, no worker) followed by its own task, as on Temporal
+        assertEquals(4, cwf.tasks.size)
+        assertEquals(listOf("s0","s1","s2__gate","s2"), cwf.tasks.map { it.taskReferenceName })
         assertEquals("SIMPLE", cwf.tasks[0].type)
+        assertEquals("WAIT", cwf.tasks[2].type)
+        assertEquals(ConductorBackend.GATE_TASK, cwf.tasks[2].name)
+        assertEquals("s2", cwf.tasks[2].inputParameters["_nodeId"])
+        assertEquals("SIMPLE", cwf.tasks[3].type)
+        assertEquals("actuate", cwf.tasks[3].name)
         assertEquals("demo-compensation", cwf.failureWorkflow)
         assertTrue(cwf.tasks.all { it.inputParameters["_pinnedVersion"] != null })
         assertEquals("1.0.0", cwf.tasks[0].inputParameters["_pinnedVersion"])
@@ -140,8 +145,30 @@ class ConductorBackendTest {
         assertEquals("\${c.output.rows}", join.inputParameters["right"])
     }
 
-    // ---- v0.2d I-3: same blockId with DISAGREEING (retry,timeout,needsWait) must fail loud, not last-wins. ----
-    @Test fun `emitTaskDefs is fail-loud when same blockId disagrees on retry-timeout-needsWait`() {
+    @Test fun `a gated block runs after its gate and keeps its own task timeout`() {
+        val ir = WorkflowIR("demo", listOf(
+            node("s0","db.read"),
+            node("s1","actuate", rev=Reversibility.IRREVERSIBLE, kind=CompensationKind.NONE,
+                 wire=IrSource.NodeOutput("s0","rows")),
+            node("s2","db.upsert", outName="written", wire=IrSource.NodeOutput("s1","rows")),
+        ))
+        val cwf: ConductorWorkflowDef = mapper.readValue(ConductorBackend.emit(ir))
+        assertEquals(listOf("s0","s1__gate","s1","s2"), cwf.tasks.map { it.taskReferenceName })
+        // downstream wiring still reads the block's output (the block's task keeps the node id)
+        assertEquals("\${s1.output.rows}", cwf.tasks[3].inputParameters["rows"])
+        val defs: List<ConductorTaskDef> = mapper.readValue(ConductorBackend.emitTaskDefs(ir))
+        assertEquals(86400L, defs.single { it.name == ConductorBackend.GATE_TASK }.timeoutSeconds)
+        assertTrue(defs.single { it.name == "actuate" }.timeoutSeconds < 86400L)
+    }
+
+    @Test fun `no gate taskdef when no block is gated`() {
+        val ir = WorkflowIR("demo", listOf(node("s0","db.read")))
+        val defs: List<ConductorTaskDef> = mapper.readValue(ConductorBackend.emitTaskDefs(ir))
+        assertTrue(defs.none { it.name == ConductorBackend.GATE_TASK })
+    }
+
+    // ---- v0.2d I-3: same blockId with DISAGREEING (retry,timeout) must fail loud, not last-wins. ----
+    @Test fun `emitTaskDefs is fail-loud when same blockId disagrees on retry-timeout`() {
         fun blk(retry: RetrySpec) = BlockContract(
             "conflicting.block", "1.0.0", BlockCategory.transform,
             forwardHandler = "h", idempotency = IdempotencySpec(IdempotencyStrategy.NONE),
