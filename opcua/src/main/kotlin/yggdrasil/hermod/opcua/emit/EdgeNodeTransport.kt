@@ -7,6 +7,7 @@ import org.eclipse.paho.client.mqttv3.MqttConnectOptions
 import org.eclipse.paho.client.mqttv3.MqttException
 import org.eclipse.paho.client.mqttv3.MqttMessage
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
+import yggdrasil.hermod.opcua.LateHangUpSockets
 
 /** Edge-node transport seam: unit tests use a fake; the live gate uses [PahoEdgeNodeTransport]. */
 interface EdgeNodeTransport : AutoCloseable {
@@ -66,6 +67,7 @@ class PahoEdgeNodeTransport(
             isAutomaticReconnect = true
             setWill(willTopic, willPayload, 0, false)   // Sparkplug B: NDEATH at QoS 0
         }
+        LateHangUpSockets.use(options, client.serverURI)
         try {
             client.connect(options).waitForCompletion()
         } catch (e: MqttException) {

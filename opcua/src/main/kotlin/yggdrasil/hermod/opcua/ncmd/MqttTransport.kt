@@ -6,6 +6,7 @@ import org.eclipse.paho.client.mqttv3.MqttCallbackExtended
 import org.eclipse.paho.client.mqttv3.MqttConnectOptions
 import org.eclipse.paho.client.mqttv3.MqttMessage
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
+import yggdrasil.hermod.opcua.LateHangUpSockets
 import java.util.concurrent.CopyOnWriteArrayList
 
 /** Minimal MQTT seam so [SparkplugNcmdApplyPort] is unit-testable with no live broker. */
@@ -41,6 +42,7 @@ class PahoMqttTransport(brokerUrl: String, clientId: String) : MqttTransport {
             isCleanSession = true
             isAutomaticReconnect = true
         }
+        LateHangUpSockets.use(opts, brokerUrl)
         client.connect(opts).waitForCompletion()
     }
 
