@@ -1,8 +1,8 @@
 package yggdrasil.hermod.app
 
 import io.temporal.client.WorkflowClient
-import io.temporal.serviceclient.WorkflowServiceStubs
 import yggdrasil.hermod.runtime.DataConverterSupport
+import yggdrasil.hermod.runtime.TemporalConnection
 import yggdrasil.hermod.runtime.TemporalEnginePort
 import yggdrasil.hermod.runtime.WorkflowInput
 
@@ -22,7 +22,7 @@ import yggdrasil.hermod.runtime.WorkflowInput
  *   status  <workflowId>                            -> print the execution status name
  */
 fun main(args: Array<String>) {
-    val service = WorkflowServiceStubs.newLocalServiceStubs()
+    val service = TemporalConnection.stubs()
     val client = WorkflowClient.newInstance(service, DataConverterSupport.clientOptions())
     val engine = TemporalEnginePort(client, TASK_QUEUE)
 

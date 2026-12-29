@@ -2,11 +2,11 @@ package yggdrasil.hermod.authoring
 
 import com.netflix.conductor.client.http.ConductorClient
 import io.temporal.client.WorkflowClient
-import io.temporal.serviceclient.WorkflowServiceStubs
 import yggdrasil.hermod.registry.Registry
 import yggdrasil.hermod.registry.WorkflowStore
 import yggdrasil.hermod.runtime.DataConverterSupport
 import yggdrasil.hermod.runtime.EnginePort
+import yggdrasil.hermod.runtime.TemporalConnection
 import yggdrasil.hermod.runtime.TemporalEnginePort
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
@@ -28,7 +28,7 @@ class EngineConfig {
     fun engineRouter(store: WorkflowStore, registry: Registry, compLedger: yggdrasil.hermod.conductor.CompLedger): EngineRouter {
         val temporal = lazy {
             TemporalEnginePort(
-                WorkflowClient.newInstance(WorkflowServiceStubs.newLocalServiceStubs(), DataConverterSupport.clientOptions()),
+                WorkflowClient.newInstance(TemporalConnection.stubs(), DataConverterSupport.clientOptions()),
                 TASK_QUEUE,
             ) as EnginePort
         }

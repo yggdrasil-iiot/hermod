@@ -226,6 +226,7 @@ The canonical scenario to try is `ot-recipe-apply` (`sensorRead â†’ recordPlan â
 | `HERMOD_WORKFLOWS_DIR` | Optional directory of workflow YAML files loaded at start, next to the bundled `workflows/*.yaml`; a file with the same name replaces the bundled one. Workflows saved from the Compose tab are stored in Postgres (table `workflow_def`), not here. Read by the worker. |
 | `HERMOD_WF_POLL_MS` | How often, in ms, the worker polls Postgres for newly deployed workflow definitions (Temporal) or re-reads the registry for published plugin blocks (Conductor). Default 3000. Read by the Temporal and Conductor workers. |
 | `HERMOD_WORKER_NAME` | The name the worker prints in its log lines. Default `worker-1` (`conductor-worker-1` for the Conductor worker). Read by the worker and the Conductor worker. |
+| `HERMOD_TEMPORAL_ADDRESS` | The address of Temporal's frontend as `<host>:<port>`, defaulting to `127.0.0.1:7233`. Read by the worker, the starter, and the control plane. |
 | `CONDUCTOR_SERVER_URL` | The Conductor server URL. Default `http://localhost:18088/api`, which already matches the bundled Compose stack, so no override is needed for it. Read by the Conductor worker. |
 | `HERMOD_FAULT_INJECT` | **Test-only**. When set to any value, it arms the fault-injection toggle the gate scripts use. |
 | `HERMOD_TEST_BLOCKS` | **Test-only**. Setting `1` adds a test block for the gate scripts. |

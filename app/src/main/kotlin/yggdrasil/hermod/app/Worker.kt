@@ -1,7 +1,6 @@
 package yggdrasil.hermod.app
 
 import io.temporal.client.WorkflowClient
-import io.temporal.serviceclient.WorkflowServiceStubs
 import io.temporal.worker.WorkerFactory
 import io.temporal.worker.WorkerOptions
 import yggdrasil.hermod.blocks.Db
@@ -13,6 +12,7 @@ import yggdrasil.hermod.runtime.BoundWorkflow
 import yggdrasil.hermod.runtime.DataConverterSupport
 import yggdrasil.hermod.runtime.RuntimeAssembly
 import yggdrasil.hermod.runtime.SagaWorkflowImpl
+import yggdrasil.hermod.runtime.TemporalConnection
 import yggdrasil.hermod.runtime.WorkflowDefLoader
 import java.io.File
 
@@ -47,7 +47,7 @@ fun main() {
     check(boundNames.isNotEmpty()) { "no workflows found (classpath workflows/*.yaml or HERMOD_WORKFLOWS_DIR) — nothing to bind" }
     println("[$workerName] bound workflows: $boundNames")
 
-    val service = WorkflowServiceStubs.newLocalServiceStubs() // localhost:7233
+    val service = TemporalConnection.stubs()
     val client = WorkflowClient.newInstance(service, DataConverterSupport.clientOptions())
     val factory = WorkerFactory.newInstance(client)
     // Temporal's default deadlock detector (1s) is a dev-machine guardrail, not a correctness property.
