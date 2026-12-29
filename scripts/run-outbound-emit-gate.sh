@@ -1315,18 +1315,20 @@ twin_log_since -E "hermod governance subscriber (cannot reach|connect to .* fail
   || fail "the twin logged no failed first connection while the broker was down"
 docker compose -f "$BROKER_COMPOSE" start hivemq-ce >/dev/null 2>&1 || fail "could not start the broker"
 wait_tcp localhost "$BROKER_PORT" 60 || fail "broker did not reopen :$BROKER_PORT"
-for _ in $(seq 1 45); do twin_log_since "hermod NBIRTH received" && break; sleep 2; done
+for _ in $(seq 1 45); do twin_log_since "hermod governance subscriber connected" && break; sleep 2; done
 twin_log_since "hermod governance subscriber connected" || fail "the twin did not connect after the broker came up"
-twin_log_since "hermod NBIRTH received" || fail "the twin saw no NBIRTH after the broker came up"
+# Hermod may be back before the twin and its NBIRTH gone by. The twin then holds Y's event, asks for a rebirth, and
+# takes the event after the NBIRTH, so the NBIRTH is checked once the event is there.
 cstart Y '{"engine":"conductor"}'; WF_Y=$RUN_WF; IY=$RUN_EI
 wait_cstatus "$WF_Y" '^COMPLETED$' 60 || fail "Y ($WF_Y) did not complete"
 wait_terminal "$IY" "$WF_Y" 45 || fail "no terminal event for Y"
 EV_Y=$(terminal_id "$IY")
 for _ in $(seq 1 30); do twin_log_since "hermod NDATA received: type=CONFIRMED .*runId=$WF_Y" && break; sleep 2; done
 twin_log_since "hermod NDATA received: type=CONFIRMED .*runId=$WF_Y" || fail "the twin did not receive Y's event over MQTT"
+twin_log_since "hermod NBIRTH received" || fail "the twin took Y's event without an NBIRTH"
 twin_has "$EV_Y" 30 || fail "the twin did not record Y's event $EV_Y"
 twin_at_end 30 || fail "the twin's cursor did not reach the ledger's last position after Y"
-case_pass "first connection retried, connected and NBIRTH seen after the broker start; Y's event $EV_Y received over MQTT and recorded once"
+case_pass "first connection retried and connected after the broker start; NBIRTH seen; Y's event $EV_Y received over MQTT and recorded once"
 
 # ---------------------------------------------------------------------------------------------------------------
 echo "[GATE] ===== E08: conflicting terminal events for one execution, both orders (T2-04, H2-05) ====="
