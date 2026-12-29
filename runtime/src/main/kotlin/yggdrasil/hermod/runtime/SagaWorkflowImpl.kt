@@ -154,9 +154,14 @@ class SagaWorkflowImpl : SagaWorkflow {
                             continue
                         }
                         // C2: a command step that ran out of time may have sent its command, and nobody recorded the end. It runs
-                        // again at once, on whichever worker is there, and goes by the attempt its first run stored.
+                        // again at once, on whichever worker is there, and goes by the attempt its first run stored. Out of time
+                        // once more, it holds: something else is wrong, and the command may still be out there.
                         if (c.id in COMMAND_BLOCKS && isOutOfTime(e) &&
                             Workflow.getVersion("command-step-out-of-time", Workflow.DEFAULT_VERSION, 1) == 1) {
+                            if (outOfTime) {
+                                nodeStates[node.nodeId] = "HELD"
+                                Workflow.sleep(Duration.ofMillis(input.commandHoldPollMs))
+                            }
                             outOfTime = true
                             continue
                         }
@@ -166,6 +171,7 @@ class SagaWorkflowImpl : SagaWorkflow {
                         Workflow.await { aborted || (retryCount[node.nodeId] ?: 0) > seen }
                         if (aborted) { nodeStates[node.nodeId] = "FAILED"; throw e }  // -> settle-all -> compensate
                         // else: a retry was requested for this node -> loop and re-attempt forward
+                        outOfTime = false   // a person has decided to send it again
                     }
                 }
                 @Suppress("UNREACHABLE_CODE")

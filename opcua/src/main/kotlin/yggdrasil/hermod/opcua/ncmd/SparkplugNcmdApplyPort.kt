@@ -83,8 +83,8 @@ class SparkplugNcmdApplyPort(
         try {
             if (attempts.byCmdId(resp.cmdId) == null) return   // unknown or a read: nothing to keep
             if (attempts.settle(resp.cmdId, stateOf(resp), resp.detail, now())) return   // its own port was still waiting
-            // Read after the settle: an attempt that was answered in time has nothing late about it.
-            if (attempts.byCmdId(resp.cmdId)?.state != AttemptState.UNCONFIRMED) return
+            // Read after the settle: the answer that settled the attempt, heard once more, has nothing late about it.
+            if (attempts.byCmdId(resp.cmdId)?.state == stateOf(resp)) return
             attempts.recordLate(LateResponse(resp.cmdId, resp.ok, resp.detail, now(), attempts.resolution(resp.cmdId) != null))
         } catch (e: Exception) {
             System.err.println("[hermod] response for ${resp.cmdId} not recorded: ${e.message}")

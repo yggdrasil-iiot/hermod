@@ -182,6 +182,14 @@ class CommandAttemptTrackingTest {
         }
     }
 
+    @Test fun `an answer that says otherwise than the attempt is kept`() {
+        val two = Two()
+        two.store.insert(Attempt(a, 1, "cmd-old", "write", "ns=2;s=Recipe/Rpm", "1500", true, "1400.0", AttemptState.REFUSED, "not sent: broker gone", clock))
+        two.answer("cmd-old", ok = true)
+        assertEquals(AttemptState.REFUSED, two.store.byCmdId("cmd-old")!!.state)
+        assertEquals(listOf(true), two.store.lateResponses("cmd-old").map { it.ok })
+    }
+
     @Test fun `a late answer that every worker hears is recorded once`() {
         val two = Two().apply { answered = false }
         assertEquals(ApplyState.UNCONFIRMED, two.write(0).state)

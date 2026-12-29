@@ -423,8 +423,8 @@ edge node session uses that term modulo 256 as its Sparkplug `bdSeq` so a late N
 holder does not look like the death of the new one. On SIGTERM a worker takes no new steps and waits
 up to 50 seconds for its active steps to finish. On the `ncmd` path every worker hears every
 Sparkplug answer and settles the stored command attempt, so a timed-out Temporal step (`opcua.write`
-or `opcua.call`) reruns on another worker, sends nothing, and either continues with the answer or
-holds as `UNCONFIRMED`. On the direct OPC UA path there is no stored attempt, so a timed-out step
+or `opcua.call`) reruns on another worker, goes by the stored attempt, and either continues with the
+answer or holds as `UNCONFIRMED`. On the direct OPC UA path there is no stored attempt, so a timed-out step
 still fails the run, and Conductor still relies on its own task timeout. A deployment must give each
 process at least 60 seconds to stop, and has to share the plugin folder across all instances, which
 on Kubernetes with several nodes requires a ReadWriteMany volume. Throughput with several replicas

@@ -38,7 +38,7 @@ Taken together, these facts mean that Hermod cannot rely on the bridge to preven
 - `REFUSED`: the bridge answered with a refusal, or the command failed before it was published.
 - `UNCONFIRMED`: the command was published and no answer arrived before the deadline, or the process restarted while waiting.
 
-When a worker stops while a Temporal command step waits, the step runs again on another worker, reads the stored attempt, and sends nothing. An attempt that is still being sent after its deadline becomes `UNCONFIRMED` and holds the step. On the direct OPC UA path there is no stored attempt, so the step fails the run.
+When a worker stops while a Temporal command step waits, the step runs again on another worker and goes by the stored attempt: an `APPLIED` or `UNCONFIRMED` one is not sent again. An attempt that is still being sent after its deadline becomes `UNCONFIRMED` and holds the step. A step that runs out of time again holds too. On the direct OPC UA path there is no stored attempt, so the step fails the run.
 
 **C3. Hold on UNCONFIRMED.** When an attempt is `UNCONFIRMED`, the step does not complete, retry, or compensate. Automatic retry and automatic compensation are disabled for that step until a resolution exists. The engine-specific mechanism used to hold the step (Temporal activity result or Conductor task status) is chosen in the H1 implementation, not here.
 
