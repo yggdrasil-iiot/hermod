@@ -3,11 +3,13 @@ package yggdrasil.hermod.runtime
 import io.temporal.activity.ActivityOptions
 import io.temporal.common.RetryOptions
 import io.temporal.failure.ApplicationFailure
+import io.temporal.failure.TimeoutFailure
 import io.temporal.workflow.Async
 import io.temporal.workflow.Promise
 import io.temporal.workflow.Workflow
 import yggdrasil.hermod.sdk.BlockInput
 import yggdrasil.hermod.sdk.BlockOutput
+import yggdrasil.hermod.sdk.RAN_OUT_OF_TIME
 import yggdrasil.hermod.compiler.IrInputWire
 import yggdrasil.hermod.compiler.IrSource
 import yggdrasil.hermod.core.CompensationKind
@@ -79,6 +81,7 @@ class SagaWorkflowImpl : SagaWorkflow {
                     }
                 }
 
+                var outOfTime = false
                 // v0.4b park loop: wraps only the BLOCK execution (steps 3-5), never the gate above.
                 while (true) {
                     nodeStates[node.nodeId] = "RUNNING"   // now active
@@ -129,7 +132,7 @@ class SagaWorkflowImpl : SagaWorkflow {
                                 )
                                 val out = stub.forward(
                                     c.id, c.version,
-                                    BlockInput(rows = effectiveRows, params = node.params, namedInputs = named, failAtBlockId = input.failAtBlockId, slowMs = slow, runId = Workflow.getInfo().workflowId,
+                                    BlockInput(rows = effectiveRows, params = if (outOfTime) node.params + (RAN_OUT_OF_TIME to "true") else node.params, namedInputs = named, failAtBlockId = input.failAtBlockId, slowMs = slow, runId = Workflow.getInfo().workflowId,
                                         executionInstanceId = input.executionInstanceId, stepId = node.nodeId)
                                 )
                                 if (c.compensation.reversibility != Reversibility.IRREVERSIBLE &&
@@ -150,12 +153,25 @@ class SagaWorkflowImpl : SagaWorkflow {
                             Workflow.sleep(Duration.ofMillis(input.commandHoldPollMs))
                             continue
                         }
+                        // C2: a command step that ran out of time may have sent its command, and nobody recorded the end. It runs
+                        // again at once, on whichever worker is there, and goes by the attempt its first run stored. Out of time
+                        // once more, it holds: something else is wrong, and the command may still be out there.
+                        if (c.id in COMMAND_BLOCKS && isOutOfTime(e) &&
+                            Workflow.getVersion("command-step-out-of-time", Workflow.DEFAULT_VERSION, 1) == 1) {
+                            if (outOfTime) {
+                                nodeStates[node.nodeId] = "HELD"
+                                Workflow.sleep(Duration.ofMillis(input.commandHoldPollMs))
+                            }
+                            outOfTime = true
+                            continue
+                        }
                         if (!input.interactive) { nodeStates[node.nodeId] = "FAILED"; throw e }  // prior behavior
                         nodeStates[node.nodeId] = "PARKED"
                         val seen = retryCount[node.nodeId] ?: 0
                         Workflow.await { aborted || (retryCount[node.nodeId] ?: 0) > seen }
                         if (aborted) { nodeStates[node.nodeId] = "FAILED"; throw e }  // -> settle-all -> compensate
                         // else: a retry was requested for this node -> loop and re-attempt forward
+                        outOfTime = false   // a person has decided to send it again
                     }
                 }
                 @Suppress("UNREACHABLE_CODE")
@@ -217,12 +233,14 @@ class SagaWorkflowImpl : SagaWorkflow {
         )
     }
 
-    private fun isHeld(e: Exception): Boolean {
-        var c: Throwable? = e
-        while (c != null) {
-            if (c is ApplicationFailure && c.type == UNCONFIRMED_TYPE) return true
-            c = c.cause
-        }
-        return false
+    private fun isHeld(e: Exception): Boolean = causes(e).any { it is ApplicationFailure && it.type == UNCONFIRMED_TYPE }
+
+    private fun isOutOfTime(e: Exception): Boolean = causes(e).any { it is TimeoutFailure }
+
+    private fun causes(e: Exception): Sequence<Throwable> = generateSequence<Throwable>(e) { it.cause }
+
+    private companion object {
+        /** The blocks that send a command to the equipment. */
+        val COMMAND_BLOCKS = setOf("opcua.write", "opcua.call")
     }
 }

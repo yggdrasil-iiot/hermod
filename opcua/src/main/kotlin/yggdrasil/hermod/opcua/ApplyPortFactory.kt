@@ -59,8 +59,28 @@ object ApplyPortFactory {
         return "[$who] ncmd target spBv1.0/$group/NCMD/$edge, commands $signing" + if (required) " (required)" else ""
     }
 
+    // One for the process: the write block and the call block share its connection. A broker that cannot be reached
+    // throws, and the next use tries again.
+    private val ncmd by lazy { SparkplugNcmdApplyPort.default() }
+
     fun default(): ApplyPort = when (mode()) {
         Mode.DIRECT -> OpcUaApplyPort.default()
-        Mode.NCMD   -> SparkplugNcmdApplyPort.default()
+        Mode.NCMD   -> ncmd
+    }
+
+    /**
+     * Connects a worker that has a broker before its first command, trying until it succeeds, so that it hears the answers
+     * to the commands of the workers beside it. Without `HERMOD_MQTT_URL` the first command connects.
+     */
+    fun listen(who: String, retryMs: Long = 3_000) {
+        if (mode() != Mode.NCMD || System.getenv("HERMOD_MQTT_URL").isNullOrBlank()) return
+        Thread({
+            var said = false
+            while (true) try { ncmd; println("[$who] hears the answers of Heimdall"); break } catch (e: Exception) {
+                if (!said) System.err.println("[$who] broker not reached yet: ${e.message}")
+                said = true
+                Thread.sleep(retryMs)
+            }
+        }, "hermod-ncmd-listen").apply { isDaemon = true }.start()
     }
 }

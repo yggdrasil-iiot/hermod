@@ -38,6 +38,8 @@ Taken together, these facts mean that Hermod cannot rely on the bridge to preven
 - `REFUSED`: the bridge answered with a refusal, or the command failed before it was published.
 - `UNCONFIRMED`: the command was published and no answer arrived before the deadline, or the process restarted while waiting.
 
+When a worker stops while a Temporal command step waits, the step runs again on another worker and goes by the stored attempt: an `APPLIED` or `UNCONFIRMED` one is not sent again. An attempt that is still being sent after its deadline becomes `UNCONFIRMED` and holds the step. A step that runs out of time again holds too. On the direct OPC UA path there is no stored attempt, so the step fails the run.
+
 **C3. Hold on UNCONFIRMED.** When an attempt is `UNCONFIRMED`, the step does not complete, retry, or compensate. Automatic retry and automatic compensation are disabled for that step until a resolution exists. The engine-specific mechanism used to hold the step (Temporal activity result or Conductor task status) is chosen in the H1 implementation, not here.
 
 **C4. Evidence for resolution.** Evidence used to resolve an `UNCONFIRMED` attempt is considered in the following order:
@@ -50,7 +52,7 @@ Hermod's code does not read the Bifrost command ledger file.
 
 **C5. What the bridge guarantees.** Hermod relies on the bridge refusing an unsigned or unauthorized command. Hermod does not rely on the bridge refusing a replayed write after a restart. That boundary is why C1 never reuses a `cmdId` and C3 forbids automatic resend.
 
-**C6. Late responses.** A response that arrives while the attempt is `UNCONFIRMED` is recorded against its `cmdId` with its arrival time and becomes evidence under C4. A response that arrives after a resolution already exists is recorded as late-after-resolution and changes nothing.
+**C6. Late responses.** A response that arrives while the attempt is `UNCONFIRMED` is recorded against its `cmdId` with its arrival time and becomes evidence under C4. A response that arrives after a resolution already exists is recorded as late-after-resolution and changes nothing. Every worker hears every response. A response for an attempt another worker is still waiting for settles that attempt and is not late. The same late response is stored once.
 
 **C7. Resolution record.** An operator resolves an `UNCONFIRMED` attempt by recording:
 
@@ -82,4 +84,5 @@ This contract does not decide the following items:
 - The engine-specific hold mechanism for `UNCONFIRMED` attempts (see C3; chosen in the H1 implementation).
 - The operator interface for resolving `UNCONFIRMED` attempts.
 - Time limits for accepting late responses.
+- What happens on Conductor when the worker of a command step stops, which Conductor's own task timeout handles.
 - Any durable replay protection inside Bifrost (that would be a Bifrost change).

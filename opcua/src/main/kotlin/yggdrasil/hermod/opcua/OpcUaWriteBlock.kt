@@ -91,6 +91,7 @@ class OpcUaWriteBlock(
                 priorMap[logical] = prior
                 port.write(key, nodeDef.nodeId, nodeDef.type, value, prior)
             } else {
+                if (RAN_OUT_OF_TIME in input.params) throw PermanentBlockFailure(NO_RECORD)
                 priorMap[logical] = port.read(nodeDef.nodeId).value
                 port.write(nodeDef.nodeId, nodeDef.type, value)
             }

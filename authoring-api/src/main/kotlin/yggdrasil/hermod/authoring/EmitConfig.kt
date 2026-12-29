@@ -25,13 +25,17 @@ class EmitConfig {
 
     @Bean fun governanceEventLedger(ds: HikariDataSource): GovernanceEventLedger = GovernanceEventLedger { ds.connection }
 
-    @Bean fun edgeSession(cs: CanonicalSetpoints?): SparkplugEdgeSession? {
+    // Only the leading control plane connects. On the others publishNdata answers false, so an event they store stays
+    // unsent until the leader's sweep sends it.
+    @Bean(destroyMethod = "") fun edgeSession(cs: CanonicalSetpoints?, leader: ControlLeader): SparkplugEdgeSession? {
         if (!on()) return null
         val group = System.getenv("HERMOD_EMIT_GROUP") ?: "Hermod"
         val edge  = System.getenv("HERMOD_EMIT_EDGE") ?: "Governance"
         val url   = System.getenv("HERMOD_EMIT_MQTT_URL") ?: error("HERMOD_EMIT_MQTT_URL required when HERMOD_EMIT_MODE is on")
         val transport = PahoEdgeNodeTransport(url, "hermod-$group-$edge")
-        return SparkplugEdgeSession(transport, group, edge, { birthNodes(cs) }).also { it.start() }
+        return SparkplugEdgeSession(transport, group, edge, { birthNodes(cs) }).also { session ->
+            leader.onChange { term -> if (term == null) session.close() else session.start(term) }
+        }
     }
 
     @Bean fun governanceEmitter(

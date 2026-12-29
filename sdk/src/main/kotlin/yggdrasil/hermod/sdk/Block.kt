@@ -2,6 +2,12 @@ package yggdrasil.hermod.sdk
 
 typealias Record = Map<String, String?>
 
+/**
+ * In [BlockInput.params] of a command step that runs again because it did not end in its time: its worker stopped, or
+ * took too long. The command may have reached the equipment.
+ */
+const val RAN_OUT_OF_TIME = "_ranOutOfTime"
+
 data class BlockInput(
     val rows: List<Record> = emptyList(),
     val params: Map<String, String> = emptyMap(),

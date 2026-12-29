@@ -5,6 +5,9 @@ import yggdrasil.hermod.opcua.emit.PahoEdgeNodeTransport
 import yggdrasil.hermod.opcua.ncmd.PahoMqttTransport
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlin.test.Test
@@ -16,11 +19,38 @@ class BrokerHangUpTest {
         val taken = AtomicInteger()
         val id = "emit-hang-up-${System.nanoTime()}"
         hangsUp(taken).use { server ->
-            PahoEdgeNodeTransport("tcp://127.0.0.1:${server.localPort}", id, firstConnectRetryMs = 100).use {
+            PahoEdgeNodeTransport("tcp://127.0.0.1:${server.localPort}", id, retryMs = 100).use {
                 it.connectWithWill("t/will", ByteArray(0))
                 awaitTaken(taken, 6)   // three attempts, each asks for MQTT 3.1.1 and then 3.1
             }
             assertEquals(0, leftAfterAWhile(id))
+        }
+    }
+
+    @Test fun `an emit transport closed while it reconnects does not come back`() {
+        // The first connection is accepted and cut, the second one gets its answer only after the transport was closed.
+        val second = CompletableFuture<Socket>()
+        val taken = AtomicInteger()
+        ServerSocket(0, 10, InetAddress.getLoopbackAddress()).use { server ->
+            thread(isDaemon = true) {
+                try {
+                    while (true) server.accept().let { s ->
+                        if (taken.incrementAndGet() == 1) { s.getInputStream().read(); s.getOutputStream().write(CONNACK); Thread.sleep(300); s.close() } else second.complete(s)
+                    }
+                } catch (_: Exception) { /* the test is over */ }
+            }
+            val births = AtomicInteger()
+            val transport = PahoEdgeNodeTransport("tcp://127.0.0.1:${server.localPort}", "emit-closed-${System.nanoTime()}", retryMs = 100)
+            transport.onConnected { births.incrementAndGet() }
+            transport.connectWithWill("t/will", ByteArray(0))
+            val late = second.get(10, TimeUnit.SECONDS)
+            transport.close()
+            late.soTimeout = 10_000
+            late.getInputStream().read()   // it has asked
+            late.getOutputStream().write(CONNACK)
+            while (late.getInputStream().read() != -1) { /* what it says until it hangs up */ }
+            Thread.sleep(500)
+            assertEquals(2, taken.get()); assertEquals(1, births.get())
         }
     }
 
@@ -33,6 +63,8 @@ class BrokerHangUpTest {
             assertEquals(0, leftAfterAWhile(id))
         }
     }
+
+    private val CONNACK = byteArrayOf(0x20, 2, 0, 0)
 
     /** A broker's proxy while the broker restarts: it takes the connection and closes it. */
     private fun hangsUp(taken: AtomicInteger): ServerSocket {

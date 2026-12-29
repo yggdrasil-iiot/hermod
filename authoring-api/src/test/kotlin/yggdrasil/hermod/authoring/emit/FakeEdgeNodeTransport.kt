@@ -30,7 +30,7 @@ class FakeEdgeNodeTransport(override var connected: Boolean = true) : EdgeNodeTr
     }
     override fun subscribe(topic: String, handler: (ByteArray) -> Unit) { subs[topic] = handler }
     override fun onConnected(handler: (Boolean) -> Unit) { onConnectedCb = handler }
-    override fun close() {}
+    override fun close() { connected = false }
 
     /** Simulate the transport's (re)connect callback. */
     fun fireConnected(reconnect: Boolean) { onConnectedCb(reconnect) }

@@ -361,7 +361,7 @@ gate scripts:
 ## 9. Scale-out & deployment topology
 
 This section covers whether the backend can scale out under load while the frontend stays a single
-portal. It does so **by design**, subject to the as-built caveat at the end of the section.
+portal. It does so **by design**, subject to the as-built limit at the end of the section.
 
 - **Backend scales horizontally.** Workers poll a shared task queue, so throughput increases by
   adding worker replicas without code changes. On Temporal, `app/.../Worker.kt` starts a
@@ -373,7 +373,8 @@ portal. It does so **by design**, subject to the as-built caveat at the end of t
   The `:authoring-api` control plane is a thin, mostly stateless edge: durable state lives in
   Postgres (`workflow_def`, `run_index`, `comp_ledger`) and in the engine, so the control
   plane can run multi-replica behind a load balancer (its only per-process state is an idempotent
-  deploy-dedupe cache, which is safe to lose). The durable engines themselves (Temporal and
+  deploy-dedupe cache, which is safe to lose, and whether it holds the lease described below). The
+  durable engines themselves (Temporal and
   Conductor) are clustered, horizontally scalable systems.
   Among the workers, only the Conductor workers write `comp_ledger`; the control plane reads it and
   deletes a run's rows on retry; a Temporal worker keeps the compensation timeline in workflow
@@ -412,13 +413,26 @@ flowchart TB
   w2 -->|"read registry / workflow_def<br/>write comp_ledger (Conductor only)"| pg
 ```
 
-**As-built limit.** The repository implements a single-process local demo: one worker, one
-`:authoring-api`, and a docker-compose stack. Scale-out is designed for, not deployed, and no
-multi-replica measurement is recorded in this repository. Architectural seams make it possible
-(poll-based workers on a shared queue, a stateless externalized-state control plane, and clustered
-engines). The Kubernetes manifests in `yggdrasil-integration` under `deploy/hermod` are run by gate
-E29 with one worker and one control plane in a kind cluster, but multi-replica, HPA, and Helm are
-not built, and the architecture is kept non-breaking toward it. See §10.
+**More than one instance.** Two or more workers (`app`) and control planes (`authoring-api`) can run
+against the same Postgres, Temporal, and broker. All control planes answer requests, while one holds
+a 12-second row in `control_lease` (renewed every 3 seconds on the database clock) to run the
+reconciliation sweep, soak supervision, automatic correction sweep, and Sparkplug edge node session.
+When the lease holder stops cleanly it releases the row at once, and when it is killed another takes
+over after at most 12 seconds plus one renewal. Each takeover increments the lease term, and the
+edge node session uses that term modulo 256 as its Sparkplug `bdSeq` so a late NDEATH from the old
+holder does not look like the death of the new one. On SIGTERM a worker takes no new steps and waits
+up to 50 seconds for its active steps to finish. On the `ncmd` path every worker hears every
+Sparkplug answer and settles the stored command attempt, so a timed-out Temporal step (`opcua.write`
+or `opcua.call`) reruns on another worker, goes by the stored attempt, and either continues with the
+answer or holds as `UNCONFIRMED`. On the direct OPC UA path there is no stored attempt, so a timed-out step
+still fails the run, and Conductor still relies on its own task timeout. A deployment must give each
+process at least 60 seconds to stop, and has to share the plugin folder across all instances, which
+on Kubernetes with several nodes requires a ReadWriteMany volume. Throughput with several replicas
+has not been measured, and HPA and Helm are not built.
+
+**As-built limit.** The stack in this repository is a single-process local demo: one worker, one
+`:authoring-api`, and docker-compose. The Kubernetes manifests are in `yggdrasil-integration` under
+`deploy/hermod`, and gate E29 runs them in a kind cluster. See §10.
 
 ## 10. Honest limits and non-goals (current)
 

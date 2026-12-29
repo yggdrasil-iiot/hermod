@@ -12,14 +12,14 @@ import java.io.File
  *  from a checked-out repo model dir via HERMOD_MODEL_DIR; unset/absent => no-op (authoring-api otherwise reads
  *  model from the classpath, not a fs dir). See designs 2026-07-03 (poller) + 2026-07-04 (dispatch). */
 @Component
-class AutoCorrectBean(private val dispatcher: AutoCorrectDispatcher, private val gate: AutoCorrectGate) {
+class AutoCorrectBean(private val dispatcher: AutoCorrectDispatcher, private val gate: AutoCorrectGate, private val leader: ControlLeader) {
     private val log = LoggerFactory.getLogger(javaClass)
     private val modelDir: File? = System.getenv("HERMOD_MODEL_DIR")?.let(::File)
 
     @Scheduled(fixedDelayString = "\${hermod.autocorrect.fixedDelayMs:20000}",
                initialDelayString = "\${hermod.autocorrect.initialDelayMs:20000}")
     fun sweep() {
-        if (gate.mode == AutoCorrectMode.OFF) return
+        if (gate.mode == AutoCorrectMode.OFF || !leader.leads) return
         val dir = modelDir?.takeIf { File(it, "fsm").isDirectory } ?: return
         try {
             val actions = if (gate.mode == AutoCorrectMode.DISPATCH) dispatcher.runOnce(dir) else dispatcher.sweepAlarmOnly(dir)

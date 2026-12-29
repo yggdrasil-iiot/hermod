@@ -43,7 +43,7 @@ class PahoMqttTransport(brokerUrl: String, clientId: String) : MqttTransport {
             isAutomaticReconnect = true
         }
         LateHangUpSockets.use(opts, brokerUrl)
-        client.connect(opts).waitForCompletion()
+        try { client.connect(opts).waitForCompletion() } catch (e: Exception) { close(); throw e }
     }
 
     override fun publish(topic: String, payload: ByteArray) {

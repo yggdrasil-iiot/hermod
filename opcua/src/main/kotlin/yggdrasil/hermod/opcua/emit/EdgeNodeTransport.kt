@@ -8,11 +8,12 @@ import org.eclipse.paho.client.mqttv3.MqttException
 import org.eclipse.paho.client.mqttv3.MqttMessage
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
 import yggdrasil.hermod.opcua.LateHangUpSockets
+import java.util.concurrent.ConcurrentHashMap
 
 /** Edge-node transport seam: unit tests use a fake; the live gate uses [PahoEdgeNodeTransport]. */
 interface EdgeNodeTransport : AutoCloseable {
     val connected: Boolean
-    /** Register the NDEATH will (topic+payload) THEN connect. */
+    /** Register the NDEATH will (topic+payload) THEN connect. After [close] it may be called again. */
     fun connectWithWill(willTopic: String, willPayload: ByteArray)
     /** Hands the message to the client; throws when it cannot (e.g. not connected). */
     fun publish(topic: String, payload: ByteArray)
@@ -32,58 +33,68 @@ interface EdgeNodeTransport : AutoCloseable {
  * is also the non-blocking, fail-open property the emit surface requires. connect/subscribe are awaited on
  * the (main) caller thread so the session is ready before the first birth.
  *
- * Paho reconnects automatically only after a first successful connect. When the broker is unreachable at start,
- * [connectWithWill] does not throw: it keeps trying every [firstConnectRetryMs] on a daemon thread, so a process
- * started during a broker outage still comes up, stores its events unsent, and births once the broker is back.
+ * It reconnects by itself and does not leave that to Paho, whose own reconnect survives a close that comes while it is
+ * connecting: a client that nobody holds any more would then take the client id from the one that has it now. When the
+ * broker is unreachable, at start or later, one daemon thread keeps trying every [retryMs]. [connectWithWill] does not
+ * throw, so a process started during a broker outage comes up, stores its events unsent, and births once the broker is back.
  */
 class PahoEdgeNodeTransport(
-    brokerUrl: String,
-    clientId: String,
-    private val firstConnectRetryMs: Long = 2_000,
+    private val brokerUrl: String,
+    private val clientId: String,
+    private val retryMs: Long = 2_000,
 ) : EdgeNodeTransport {
     private val log = org.slf4j.LoggerFactory.getLogger(PahoEdgeNodeTransport::class.java)
-    private val client = MqttAsyncClient(brokerUrl, clientId, MemoryPersistence())
-    @Volatile private var closed = false
+    /** The client of the current session; null before [connectWithWill] and after [close]. */
+    @Volatile private var client: MqttAsyncClient? = null
     private var onConnectedCb: (Boolean) -> Unit = {}
-    private val subs = mutableListOf<Pair<String, (ByteArray) -> Unit>>()
-    @Volatile private var willTopic: String = ""
-    @Volatile private var willPayload: ByteArray = ByteArray(0)
+    private val subs = ConcurrentHashMap<String, (ByteArray) -> Unit>()
 
-    override val connected: Boolean get() = client.isConnected
+    override val connected: Boolean get() = client?.isConnected == true
 
     override fun connectWithWill(willTopic: String, willPayload: ByteArray) {
-        this.willTopic = willTopic; this.willPayload = willPayload
-        client.setCallback(object : MqttCallbackExtended {
-            override fun connectComplete(reconnect: Boolean, serverURI: String) {
-                subs.forEach { (t, h) -> client.subscribe(t, 1) { _, m -> h(m.payload) } }
-                onConnectedCb(reconnect)
-            }
-            override fun connectionLost(cause: Throwable?) {}
-            override fun messageArrived(topic: String, message: MqttMessage) {}
-            override fun deliveryComplete(token: IMqttDeliveryToken?) {}
-        })
+        val client = MqttAsyncClient(brokerUrl, clientId, MemoryPersistence())
         val options = MqttConnectOptions().apply {
             isCleanSession = true
-            isAutomaticReconnect = true
             setWill(willTopic, willPayload, 0, false)   // Sparkplug B: NDEATH at QoS 0
         }
         LateHangUpSockets.use(options, client.serverURI)
+        client.setCallback(object : MqttCallbackExtended {
+            private var born = false
+            override fun connectComplete(reconnect: Boolean, serverURI: String) {
+                if (this@PahoEdgeNodeTransport.client !== client) return   // closed meanwhile; whoever connected it ends it
+                subs.forEach { (t, h) -> client.subscribe(t, 1) { _, m -> h(m.payload) } }
+                onConnectedCb(born)
+                born = true
+            }
+            override fun connectionLost(cause: Throwable?) {
+                log.warn("emit broker lost ({}); retrying every {} ms", cause.toString(), retryMs)
+                keepConnecting(client, options)
+            }
+            override fun messageArrived(topic: String, message: MqttMessage) {}
+            override fun deliveryComplete(token: IMqttDeliveryToken?) {}
+        })
+        this.client = client
         try {
-            client.connect(options).waitForCompletion()
+            connect(client, options)
         } catch (e: MqttException) {
-            log.warn("emit broker unreachable at start ({}); retrying every {} ms", e.toString(), firstConnectRetryMs)
-            Thread({ retryFirstConnect(options) }, "hermod-emit-first-connect").apply { isDaemon = true }.start()
+            log.warn("emit broker unreachable at start ({}); retrying every {} ms", e.toString(), retryMs)
+            keepConnecting(client, options)
         }
     }
 
-    // Until the first connect succeeds; connectComplete (reconnect=false) then subscribes and births as usual.
-    private fun retryFirstConnect(options: MqttConnectOptions) {
-        while (!closed && !client.isConnected) {
-            try { Thread.sleep(firstConnectRetryMs) } catch (_: InterruptedException) { return }
-            if (closed) return
-            try { client.connect(options).waitForCompletion(); return }
-            catch (e: MqttException) { log.debug("emit first connect retry failed: {}", e.toString()) }
-        }
+    /** One attempt. Paho does not close a client that is connecting, so one that was closed meanwhile is ended here. */
+    private fun connect(client: MqttAsyncClient, options: MqttConnectOptions) {
+        try { client.connect(options).waitForCompletion() } finally { if (this.client !== client) end(client) }
+    }
+
+    private fun keepConnecting(client: MqttAsyncClient, options: MqttConnectOptions) {
+        Thread({
+            while (this.client === client && !client.isConnected) {
+                Thread.sleep(retryMs)
+                if (this.client !== client) break
+                try { connect(client, options) } catch (e: MqttException) { log.debug("emit connect retry failed: {}", e.toString()) }
+            }
+        }, "hermod-emit-connect").apply { isDaemon = true }.start()
     }
 
     override fun publish(topic: String, payload: ByteArray) {
@@ -92,16 +103,22 @@ class PahoEdgeNodeTransport(
         // never blocks the reconcile/API thread (NDATA) — the emit surface is FAIL-OPEN.
         // Throw rather than drop when the link is down, so the session can report the event as not
         // sent and the emitter retries it (a silent no-op here would be recorded as published).
-        check(client.isConnected) { "MQTT client not connected" }
+        val client = client
+        check(client != null && client.isConnected) { "MQTT client not connected" }
         client.publish(topic, payload, 0, false)
     }
     override fun subscribe(topic: String, handler: (ByteArray) -> Unit) {
-        subs += topic to handler
-        if (client.isConnected) client.subscribe(topic, 1) { _, m -> handler(m.payload) }
+        subs[topic] = handler
+        client?.takeIf { it.isConnected }?.subscribe(topic, 1) { _, m -> handler(m.payload) }
     }
     override fun onConnected(handler: (Boolean) -> Unit) { onConnectedCb = handler }
     override fun close() {
-        closed = true
+        val client = client ?: return
+        this.client = null
+        end(client)
+    }
+
+    private fun end(client: MqttAsyncClient) {
         try { if (client.isConnected) client.disconnect().waitForCompletion(2000) } catch (_: Exception) {}
         try { client.close() } catch (_: Exception) {}
     }
