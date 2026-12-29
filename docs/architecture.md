@@ -416,8 +416,9 @@ flowchart TB
 `:authoring-api`, and a docker-compose stack. Scale-out is designed for, not deployed, and no
 multi-replica measurement is recorded in this repository. Architectural seams make it possible
 (poll-based workers on a shared queue, a stateless externalized-state control plane, and clustered
-engines), but a multi-replica Kubernetes / HPA / Helm deployment is not built, and the architecture
-is kept non-breaking toward it. See §10.
+engines). The Kubernetes manifests in `yggdrasil-integration` under `deploy/hermod` are run by gate
+E29 with one worker and one control plane in a kind cluster, but multi-replica, HPA, and Helm are
+not built, and the architecture is kept non-breaking toward it. See §10.
 
 ## 10. Honest limits and non-goals (current)
 

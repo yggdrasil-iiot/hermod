@@ -9,7 +9,7 @@ This guide is for a developer who wants to **run** Hermod on their own machine, 
 Two things to know before you start:
 
 - **License — Apache-2.0.** Hermod is licensed under the [Apache License, Version 2.0](../LICENSE), an OSI-approved open-source license. Commercial and noncommercial use are both permitted under Apache-2.0's terms.
-- **Maturity — demo-grade.** What you run from this repo is a **single-process local demo**: one worker, the Docker Compose stack on one host. There is no PLC connector, and the OPC UA client and the Sparkplug B / MQTT adapter **target only simulators** (the Sparkplug gates add a broker) in this repository's tests and gate scripts, and none has run against field equipment. There is **no Kubernetes / production deployment**, and the Conductor observation overlay is **eventually consistent**. It is an engineering artifact that proves the durable-saga core, not a shippable product. See [§5](#5-limits--license).
+- **Maturity — demo-grade.** What you run from this repo is a **single-process local demo**: one worker, the Docker Compose stack on one host. There is no PLC connector, and the OPC UA client and the Sparkplug B / MQTT adapter **target only simulators** (the Sparkplug gates add a broker) in this repository's tests and gate scripts, and none has run against field equipment. There is **no production deployment** (Kubernetes manifests for the worker and the control plane are in `yggdrasil-integration` under `deploy/hermod`, where gate E29 runs one of each in a kind cluster), and the Conductor observation overlay is **eventually consistent**. It is an engineering artifact that proves the durable-saga core, not a shippable product. See [§5](#5-limits--license).
 
 ---
 
@@ -372,7 +372,7 @@ Contract: [contracts/r02-command-tracking.md](contracts/r02-command-tracking.md)
 
 **Demo-grade, honestly:**
 
-- **Single-process local stack.** One worker, the Compose stack on one host — not a scaled or production deployment, and there is no Kubernetes/production deploy path here.
+- **Single-process local stack.** One worker, the Compose stack on one host — not a scaled or production deployment; Kubernetes manifests for the worker and the control plane are in `yggdrasil-integration` under `deploy/hermod`, and more than one replica has not been run.
 - **Limited OT connectors.** There is no PLC connector, and the demo `actuate` block drives no hardware. The real OPC UA client is limited to security `None`, optional username authentication, `Double`-only writes, and `opcua.call` as a Boolean trigger plus rising-edge poll (not a Method call); it is tested in this repository only against the embedded Milo simulator. The Ignition gate (`run-ignition-interop-gate.sh`) has no recorded result in this repository, its NodeIds having been browsed from a live Ignition server (2026-07-02); the Sparkplug B / MQTT gate scripts exist but are cross-repo (`sparkplug-governance-lab`, `resequence-twin-lab`) and their far end is again the Milo simulator; nothing has run against field equipment.
 - **Conductor overlay is eventually consistent.** The Conductor observation/compensation overlay reflects state with a lag; Temporal is the load-bearing durable engine (crash-recovery/replay is proven on Temporal).
 
