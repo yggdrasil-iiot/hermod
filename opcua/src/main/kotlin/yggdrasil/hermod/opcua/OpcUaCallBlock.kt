@@ -57,6 +57,7 @@ class OpcUaCallBlock(
         val outcome = if (port is TrackedApplyPort) {
             port.call(ApplyAttempts.key(input, id, "activate"), commandNodeId, doneNodeId, BRIDGE_CALL_BUDGET_MS, doneClear)
         } else {
+            if (RAN_OUT_OF_TIME in input.params) throw PermanentBlockFailure(NO_RECORD)
             port.call(commandNodeId, doneNodeId, timeoutMs = BRIDGE_CALL_BUDGET_MS, doneClear = doneClear)
         }
         if (outcome.state == ApplyState.UNCONFIRMED) {
@@ -82,6 +83,9 @@ class OpcUaCallBlock(
         }
     }
 }
+
+/** Why a direct command step that ran out of time fails, where one through Heimdall holds and finds its attempt. */
+internal const val NO_RECORD = "the step ran out of time, and a direct command leaves no record of whether it was sent"
 
 /** The bridge's poll budget for one activate call (the call's rising-edge wait at Heimdall). */
 const val BRIDGE_CALL_BUDGET_MS = 30_000L

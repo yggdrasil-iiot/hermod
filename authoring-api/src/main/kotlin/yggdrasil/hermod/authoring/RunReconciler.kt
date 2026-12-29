@@ -21,6 +21,8 @@ class RunReconciler(
     private val emitter: yggdrasil.hermod.authoring.emit.GovernanceEventEmitter? = null,
     // R01: ends the run's execution instance when the run is first seen terminal (null in DB-free unit tests).
     private val executions: yggdrasil.hermod.registry.ExecutionLedger? = null,
+    // With several control planes one of them sweeps (null only in tests that build the reconciler directly).
+    private val leader: ControlLeader? = null,
 ) {
     private val log = LoggerFactory.getLogger(RunReconciler::class.java)
     private val graceMs = 30_000L   // backend analogue of RunDetail TERMINAL_GRACE=30 (×1s); §3.3
@@ -65,7 +67,7 @@ class RunReconciler(
     @Scheduled(fixedDelayString = "\${hermod.reconciler.fixedDelayMs:10000}",
                initialDelayString = "\${hermod.reconciler.initialDelayMs:10000}")
     fun sweep() {
-        if (System.getenv("HERMOD_RECONCILER_DISABLED") == "1") return
+        if (System.getenv("HERMOD_RECONCILER_DISABLED") == "1" || leader?.leads == false) return
         emitter?.flushPending()   // resend governance events claimed while the broker was unreachable
         for (row in runStore.archivedOrInFlight(graceMs)) reconcile(row.runId)
         // Executions seen terminal whose terminal event is not stored yet, frozen or not (H2 item 7), then send them.

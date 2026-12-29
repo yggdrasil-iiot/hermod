@@ -42,6 +42,9 @@ interface TrackedApplyPort : ApplyPort {
  * [attempts] before publishing and never send a second attempt while the last one is UNCONFIRMED and unresolved
  * (C3). A response that arrives after its wait ended is stored as a late response (C6).
  *
+ * Every worker hears every answer. One that belongs to a command another worker sent settles that worker's attempt, so
+ * the answer is kept even when the worker that asked for it has stopped.
+ *
  * @param transport MQTT seam (Paho in prod, a fake in tests).
  * @param group/edge Sparkplug identity of Heimdall's command edge (topics derived below).
  * @param deadlineMs base await deadline for write/read (call adds the bridge's own poll budget).
@@ -72,18 +75,23 @@ class SparkplugNcmdApplyPort(
 
     private fun onResponse(bytes: ByteArray) {
         val resp = try { SpbCodec.decodeResponse(bytes) } catch (_: Exception) { return }
-        // remove returns null for a late/duplicate/unknown cmdId; a late answer to a stored attempt is kept (C6).
-        pending.remove(resp.cmdId)?.complete(resp) ?: recordLate(resp)
+        // remove returns null for a cmdId nobody waits for here: another port's, a late one, a duplicate or an unknown one.
+        pending.remove(resp.cmdId)?.complete(resp) ?: notAwaitedHere(resp)
     }
 
-    private fun recordLate(resp: NcmdResponse) {
+    private fun notAwaitedHere(resp: NcmdResponse) {
         try {
             if (attempts.byCmdId(resp.cmdId) == null) return   // unknown or a read: nothing to keep
+            if (attempts.settle(resp.cmdId, stateOf(resp), resp.detail, now())) return   // its own port was still waiting
+            // Read after the settle: an attempt that was answered in time has nothing late about it.
+            if (attempts.byCmdId(resp.cmdId)?.state != AttemptState.UNCONFIRMED) return
             attempts.recordLate(LateResponse(resp.cmdId, resp.ok, resp.detail, now(), attempts.resolution(resp.cmdId) != null))
         } catch (e: Exception) {
-            System.err.println("[hermod] late response for ${resp.cmdId} not recorded: ${e.message}")
+            System.err.println("[hermod] response for ${resp.cmdId} not recorded: ${e.message}")
         }
     }
+
+    private fun stateOf(resp: NcmdResponse) = if (resp.ok) AttemptState.APPLIED else AttemptState.REFUSED
 
     /** What happened to one published command. */
     private sealed interface Exchange {
@@ -199,8 +207,7 @@ class SparkplugNcmdApplyPort(
         }
         return when (val x = publish(cmdId)) {
             is Exchange.Answered -> {
-                val state = if (x.resp.ok) AttemptState.APPLIED else AttemptState.REFUSED
-                attempts.settle(cmdId, state, x.resp.detail, now())
+                attempts.settle(cmdId, stateOf(x.resp), x.resp.detail, now())
                 ApplyOutcome(x.resp.ok, x.resp.detail, cmdId = cmdId)
             }
             is Exchange.NotSent -> {

@@ -15,8 +15,12 @@ import yggdrasil.hermod.runtime.SagaWorkflowImpl
 import yggdrasil.hermod.runtime.TemporalConnection
 import yggdrasil.hermod.runtime.WorkflowDefLoader
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 const val TASK_QUEUE = "hermod-v0_1-tq"
+
+/** Longer than a command waits for its answer: 15 seconds, and the time a call gives the equipment. */
+private const val STOP_WAIT_S = 50L
 
 fun main() {
     val workerName = System.getenv("HERMOD_WORKER_NAME") ?: "worker-1"
@@ -96,6 +100,16 @@ fun main() {
             Thread.sleep(pollMs)
         }
     }.apply { isDaemon = true; name = "wf-deploy-poll" }.start()
+
+    // Asked to stop, the worker takes no more steps and finishes those it has. A command that waits for its answer then
+    // gets it, where a worker that just stops leaves a command that a person has to look into.
+    Runtime.getRuntime().addShutdownHook(Thread {
+        println("[$workerName] stopping; finishing the steps it has")
+        factory.shutdown()
+        factory.awaitTermination(STOP_WAIT_S, TimeUnit.SECONDS)
+        println("[$workerName] stopped" + if (factory.isTerminated) "" else " with steps unfinished")
+    })
+    yggdrasil.hermod.opcua.ApplyPortFactory.listen(workerName)
 
     println("[$workerName] starting; polling $TASK_QUEUE")
     factory.start()

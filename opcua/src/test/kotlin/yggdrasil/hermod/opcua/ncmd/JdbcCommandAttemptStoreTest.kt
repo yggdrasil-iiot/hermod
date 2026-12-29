@@ -53,6 +53,19 @@ class JdbcCommandAttemptStoreTest {
         assertTrue(store.openUnconfirmed().none { it.cmdId == "c3" })
     }
 
+    @Test fun `workers that start together all find the tables, and one late response is stored once`() {
+        DriverManager.getConnection(pg.jdbcUrl, pg.username, pg.password).use { c ->
+            c.createStatement().use { it.execute("CREATE SCHEMA IF NOT EXISTS together; DROP TABLE IF EXISTS together.command_attempt, together.command_resolution, together.command_late_response") }
+        }
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
+        try {
+            val url = pg.jdbcUrl + (if ("?" in pg.jdbcUrl) "&" else "?") + "currentSchema=together"
+            val stores = List(8) { JdbcCommandAttemptStore { DriverManager.getConnection(url, pg.username, pg.password) } }
+            pool.invokeAll(stores.mapIndexed { i, s -> java.util.concurrent.Callable { s.recordLate(LateResponse("c5", true, "ok", i.toLong(), false)) } }).forEach { it.get() }
+            assertEquals(1, stores[0].lateResponses("c5").size)
+        } finally { pool.shutdown() }
+    }
+
     @Test fun `late responses are kept in arrival order`() {
         store.recordLate(LateResponse("c4", true, "ok", 1, false))
         store.recordLate(LateResponse("c4", true, "dup", 2, true))

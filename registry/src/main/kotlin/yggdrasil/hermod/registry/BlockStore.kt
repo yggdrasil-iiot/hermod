@@ -1,6 +1,8 @@
 package yggdrasil.hermod.registry
 
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
 /** Content-addressed jar directory: a plugin jar lands at `<root>/<id>/<version>/<sha256>.jar`. Idempotent. */
@@ -15,7 +17,14 @@ class BlockStore(private val root: File = File(System.getenv("HERMOD_PLUGIN_DIR"
         val sha = sha256(jar)
         val dir = File(root, "$id/$version").apply { mkdirs() }
         val dest = File(dir, "$sha.jar")
-        if (!dest.exists()) jar.copyTo(dest)   // content-addressed -> idempotent
+        if (!dest.exists()) {   // content-addressed -> idempotent
+            // Under its name only once it is whole: a worker, or a second publisher, may look for it meanwhile.
+            val part = File.createTempFile(sha, ".part", dir)
+            try {
+                jar.copyTo(part, overwrite = true)
+                Files.move(part.toPath(), dest.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } finally { part.delete() }
+        }
         return Stored(dest.absolutePath, sha)
     }
 

@@ -148,6 +148,49 @@ class CommandAttemptTrackingTest {
         assertEquals(1, bridge.sends()); assertEquals("call", bridge.applied.single().op)
     }
 
+    // Two workers: each hears every answer, as with two subscriptions to the one RESULT topic.
+    private inner class Two(val store: InMemoryCommandAttemptStore = InMemoryCommandAttemptStore()) {
+        val sent = mutableListOf<String>()
+        var answered = true
+        private val fakes = List(2) { FakeMqttTransport() }
+        val ports = fakes.map { f ->
+            f.onPublish { _, bytes -> SpbCodec.decodeCommand(bytes).cmdId.let { sent += it; if (answered) answer(it) } }
+            SparkplugNcmdApplyPort(f, "Bifrost:Line1", "recipe-edge-cmd", deadlineMs = 200, idgen = { "cmd-${++seq}" }, attempts = store, now = { clock })
+        }
+        fun answer(cmdId: String, ok: Boolean = true) =
+            fakes.reversed().forEach { it.deliver(result, SpbCodec.encodeResponse(NcmdResponse(cmdId, ok, detail = "ok"))) }
+        fun write(worker: Int) = ports[worker].write(a, "ns=2;s=Recipe/Rpm", "Double", "1500", "1400.0")
+    }
+
+    @Test fun `an answer another worker waits for is not a late one`() {
+        val two = Two()
+        assertEquals(ApplyState.APPLIED, two.write(0).state)
+        assertEquals(AttemptState.APPLIED, two.store.byCmdId("cmd-1")!!.state)
+        assertTrue(two.store.lateResponses("cmd-1").isEmpty())
+        assertEquals(ApplyState.APPLIED, two.write(1).state)      // the step runs again on the other worker
+        assertEquals(listOf("cmd-1"), two.sent)
+    }
+
+    @Test fun `an answer to a command of a worker that stopped settles the attempt`() {
+        for ((ok, state) in listOf(true to AttemptState.APPLIED, false to AttemptState.REFUSED)) {
+            val two = Two()
+            two.store.insert(Attempt(a, 1, "cmd-old", "write", "ns=2;s=Recipe/Rpm", "1500", true, "1400.0", AttemptState.SENDING, "", clock))
+            assertEquals(ApplyState.UNCONFIRMED, two.write(1).state)   // still waited for, as far as the other worker can know
+            two.answer("cmd-old", ok)
+            assertEquals(state, two.store.byCmdId("cmd-old")!!.state)
+            assertTrue(two.store.lateResponses("cmd-old").isEmpty()); assertTrue(two.sent.isEmpty())
+        }
+    }
+
+    @Test fun `a late answer that every worker hears is recorded once`() {
+        val two = Two().apply { answered = false }
+        assertEquals(ApplyState.UNCONFIRMED, two.write(0).state)
+        two.answer("cmd-1")
+        assertEquals(listOf(false), two.store.lateResponses("cmd-1").map { it.afterResolution })
+        assertEquals(ApplyState.UNCONFIRMED, two.write(1).state)       // it stays held until a person resolves it
+        assertEquals(listOf("cmd-1"), two.sent)
+    }
+
     @Test fun `an untracked write that gets no answer is UNCONFIRMED, and stores nothing`() {
         val bridge = Bridge().apply { dropAnswer += "cmd-1" }; val store = InMemoryCommandAttemptStore()
         val out = port(bridge, store).write("ns=2;s=Recipe/Rpm", "Double", "1500")

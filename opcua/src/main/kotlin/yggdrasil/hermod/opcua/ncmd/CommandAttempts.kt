@@ -60,6 +60,7 @@ interface CommandAttemptStore {
     fun resolution(cmdId: String): Resolution?
     /** Stores [r] when its attempt is UNCONFIRMED and has no resolution yet; false otherwise. */
     fun resolve(r: Resolution): Boolean
+    /** Stores [r] once: every worker hears the same response, and each of them records it. */
     fun recordLate(r: LateResponse)
     fun lateResponses(cmdId: String): List<LateResponse>
     /** UNCONFIRMED attempts that have no resolution, oldest first. */
@@ -72,8 +73,18 @@ class JdbcCommandAttemptStore(private val connect: () -> Connection = OpcuaDb::c
     @Volatile private var ready = false
 
     private fun <T> db(block: (Connection) -> T): T = connect().use { c ->
-        if (!ready) { c.createStatement().use { it.execute(DDL) }; ready = true }
+        // IF NOT EXISTS does not keep two workers that create the same table at once apart; the lock does.
+        if (!ready) { locked(c, "hermod-ddl") { c.createStatement().use { it.execute(DDL) } }; ready = true }
         block(c)
+    }
+
+    /** [work] in one transaction, with nobody else inside the same [name]. */
+    private fun <T> locked(c: Connection, name: String, work: () -> T): T {
+        c.autoCommit = false
+        try {
+            c.prepareStatement("SELECT pg_advisory_xact_lock(hashtext(?))").use { it.setString(1, name); it.execute() }
+            return work().also { c.commit() }
+        } catch (e: Exception) { c.rollback(); throw e } finally { c.autoCommit = true }
     }
 
     override fun latest(key: AttemptKey): Attempt? = one("$SELECT WHERE execution_instance_id=? AND step_id=? AND business_request_id=? ORDER BY attempt_no DESC LIMIT 1", key)
@@ -136,9 +147,15 @@ class JdbcCommandAttemptStore(private val connect: () -> Connection = OpcuaDb::c
     }
 
     override fun recordLate(r: LateResponse) = db { c ->
-        c.prepareStatement("INSERT INTO command_late_response(cmd_id, ok, detail, arrived_at_ms, after_resolution) VALUES (?,?,?,?,?)").use { ps ->
-            ps.setString(1, r.cmdId); ps.setBoolean(2, r.ok); ps.setString(3, r.detail); ps.setLong(4, r.arrivedAtMs); ps.setBoolean(5, r.afterResolution)
-            ps.executeUpdate(); Unit
+        locked(c, "hermod-late:${r.cmdId}") {
+            c.prepareStatement(
+                "INSERT INTO command_late_response(cmd_id, ok, detail, arrived_at_ms, after_resolution) SELECT ?,?,?,?,? WHERE NOT EXISTS " +
+                    "(SELECT 1 FROM command_late_response WHERE cmd_id=? AND ok=? AND detail=? AND after_resolution=?)"
+            ).use { ps ->
+                ps.setString(1, r.cmdId); ps.setBoolean(2, r.ok); ps.setString(3, r.detail); ps.setLong(4, r.arrivedAtMs); ps.setBoolean(5, r.afterResolution)
+                ps.setString(6, r.cmdId); ps.setBoolean(7, r.ok); ps.setString(8, r.detail); ps.setBoolean(9, r.afterResolution)
+                ps.executeUpdate(); Unit
+            }
         }
     }
 
@@ -226,7 +243,7 @@ class InMemoryCommandAttemptStore : CommandAttemptStore {
         if (byCmdId(r.cmdId)?.state != AttemptState.UNCONFIRMED || r.cmdId in resolutions) return false
         resolutions[r.cmdId] = r; return true
     }
-    @Synchronized override fun recordLate(r: LateResponse) { late += r }
+    @Synchronized override fun recordLate(r: LateResponse) { if (late.none { it.copy(arrivedAtMs = r.arrivedAtMs) == r }) late += r }
     @Synchronized override fun lateResponses(cmdId: String) = late.filter { it.cmdId == cmdId }
     @Synchronized override fun openUnconfirmed() =
         attempts.filter { it.state == AttemptState.UNCONFIRMED && it.cmdId !in resolutions }.sortedBy { it.createdAtMs }

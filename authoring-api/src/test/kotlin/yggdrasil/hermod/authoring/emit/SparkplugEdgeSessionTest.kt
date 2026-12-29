@@ -41,6 +41,19 @@ class SparkplugEdgeSessionTest {
         assertEquals(1L, seqOf(ndata[0].second)); assertEquals(2L, seqOf(ndata[1].second))
     }
 
+    @Test fun `a session that ends says NDEATH, and the next one has its own bdSeq`() {
+        fun bdSeqOf(b: ByteArray) = SparkplugBPayloadDecoder().buildFromByteArray(b, null).metrics.single { it.name == "bdSeq" }.value.toString()
+        val t = FakeEdgeNodeTransport(connected = false)
+        val s = SparkplugEdgeSession(t, "Hermod", "Governance", { emptyList() })
+        s.close()                                                        // never began: nothing to say
+        assertTrue(t.published.isEmpty())
+        s.start(7); t.fireConnected(false); s.close()
+        assertFalse(s.publishNdata(sampleEvent()))
+        s.start(256 + 8); t.fireConnected(false)
+        assertEquals(listOf("NBIRTH" to "7", "NDEATH" to "7", "NBIRTH" to "8"), t.published.map { it.first.split("/")[2] to bdSeqOf(it.second) })
+        assertEquals("8", bdSeqOf(t.willPayload))
+    }
+
     @Test fun `rebirth NCMD re-publishes NBIRTH at seq 0`() {
         val t = FakeEdgeNodeTransport(); val s = SparkplugEdgeSession(t, "Hermod", "Governance", { emptyList() })
         s.start(); t.fireConnected(false); s.publishNdata(sampleEvent())

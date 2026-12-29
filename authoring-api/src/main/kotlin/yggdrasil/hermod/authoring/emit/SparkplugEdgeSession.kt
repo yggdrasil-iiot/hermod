@@ -11,10 +11,12 @@ import org.slf4j.LoggerFactory
 /**
  * A standard, spec-compliant Sparkplug B Edge Node session (spec 2026-07-01 §3.4).
  *
- * bdSeq is stable per process lifetime (Paho auto-reconnect = one logical session): the NDEATH
+ * bdSeq is the one [start] was given (Paho auto-reconnect = one logical session): the NDEATH
  * will is registered once with the initial bdSeq, so every re-birth after an auto-reconnect carries
  * the same current bdSeq (spec-consistent — bdSeq identifies a birth/death pair per session). seq
  * resets to 0 on every NBIRTH (start + rebirth) and increments per NDATA (0..255 rolling).
+ * With several control planes the leading one has the session, and gives it the term it leads in: the
+ * NDEATH of the one before, which may arrive after this NBIRTH, then names another session.
  * Thread-safe: publishNdata and NBIRTH share one lock; safe from the sweep thread and HTTP threads.
  */
 open class SparkplugEdgeSession(
@@ -22,20 +24,21 @@ open class SparkplugEdgeSession(
     private val group: String,
     private val edge: String,
     private val birthSetpoints: () -> List<GovernedNode>,   // last-known state for NBIRTH
-    private val bdSeq: Long = 0L,
 ) : AutoCloseable {
     private val log = LoggerFactory.getLogger(SparkplugEdgeSession::class.java)
     private val lock = Any()
     private var seq = 0L
+    @Volatile private var bdSeq = 0L
     private val nbirth get() = "spBv1.0/$group/NBIRTH/$edge"
     private val ndata  get() = "spBv1.0/$group/NDATA/$edge"
     private val ndeath get() = "spBv1.0/$group/NDEATH/$edge"
     private val ncmd   get() = "spBv1.0/$group/NCMD/$edge"
 
-    fun start() {
+    fun start(bdSeq: Long = 0L) {
+        this.bdSeq = bdSeq % 256
         transport.onConnected { _ -> publishNbirth() }
         transport.subscribe(ncmd) { bytes -> onNcmd(bytes) }
-        transport.connectWithWill(ndeath, SpbNodeCodec.encodeNdeath(bdSeq))
+        transport.connectWithWill(ndeath, SpbNodeCodec.encodeNdeath(this.bdSeq))
     }
 
     private fun publishNbirth(): Unit = synchronized(lock) {
@@ -66,8 +69,14 @@ open class SparkplugEdgeSession(
         } catch (e: Exception) { log.warn("bad NCMD: {}", e.toString()) }
     }
 
-    /** Disposes the underlying MQTT client + its reconnect thread. Spring auto-invokes this as the bean destroy method. */
-    override fun close() = transport.close()
+    /**
+     * Ends the session: says NDEATH, which the broker does not say for a client that leaves in order, and disposes the
+     * MQTT client with its reconnect thread. [start] may begin another one.
+     */
+    override fun close() {
+        synchronized(lock) { if (transport.connected) safe { transport.publish(ndeath, SpbNodeCodec.encodeNdeath(bdSeq)) } }
+        transport.close()
+    }
 
     private fun <T> safe(b: () -> T): T? = try { b() } catch (e: Exception) { log.warn("emit failed: {}", e.toString()); null }
 }

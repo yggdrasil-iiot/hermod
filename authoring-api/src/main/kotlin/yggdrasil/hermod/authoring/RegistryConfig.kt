@@ -5,11 +5,15 @@ import yggdrasil.hermod.blocks.Db
 import yggdrasil.hermod.dispatch.DispatchAssembly
 import yggdrasil.hermod.registry.BlockIndex
 import yggdrasil.hermod.registry.BlockStore
+import yggdrasil.hermod.registry.ControlLease
 import yggdrasil.hermod.registry.Registry
 import yggdrasil.hermod.registry.RunStore
 import yggdrasil.hermod.registry.WorkflowStore
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+
+/** How long another control plane waits before it takes over from one that stopped without a word. */
+private const val CONTROL_LEASE_MS = 12_000L
 
 @Configuration
 class RegistryConfig {
@@ -36,6 +40,21 @@ class RegistryConfig {
         DispatchAssembly.buildRegistry(index, store)
 
     @Bean fun workflowStore(ds: HikariDataSource): WorkflowStore = WorkflowStore { ds.connection }
+
+    // Not from the pool: a renewal has to end well before the lease does, also when the pool is used up or the database
+    // does not answer. One that is not closed in order leaves the lease to run out.
+    @Bean fun controlLeader(): ControlLeader {
+        val holder = "${System.getenv("HOSTNAME") ?: "control-plane"}-${java.util.UUID.randomUUID()}"
+        val settings = java.util.Properties().apply {
+            setProperty("user", Db.user); setProperty("password", Db.pass)
+            for (limit in listOf("loginTimeout", "connectTimeout", "socketTimeout")) setProperty(limit, "2")
+        }
+        return ControlLeader(ControlLease("control-plane", holder, CONTROL_LEASE_MS) { java.sql.DriverManager.getConnection(Db.url, settings) })
+    }
+
+    // After every bean that listens for a change of the leader exists.
+    @Bean fun controlLeaderStart(leader: ControlLeader) =
+        org.springframework.context.ApplicationListener<org.springframework.boot.context.event.ApplicationReadyEvent> { leader.start() }
 
     @Bean fun runStore(ds: HikariDataSource): RunStore = RunStore { ds.connection }
 
