@@ -71,10 +71,10 @@ open class SparkplugEdgeSession(
 
     /**
      * Ends the session: says NDEATH, which the broker does not say for a client that leaves in order, and disposes the
-     * MQTT client with its reconnect thread. [start] may begin another one.
+     * MQTT client with its reconnect thread. An NDEATH that cannot be written is left to the broker. [start] may begin another one.
      */
     override fun close() {
-        synchronized(lock) { if (transport.connected) safe { transport.publish(ndeath, SpbNodeCodec.encodeNdeath(bdSeq)) } }
+        synchronized(lock) { if (transport.connected) safe { transport.publishLast(ndeath, SpbNodeCodec.encodeNdeath(bdSeq)) } }
         transport.close()
     }
 

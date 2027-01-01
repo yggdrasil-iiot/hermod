@@ -17,6 +17,11 @@ interface EdgeNodeTransport : AutoCloseable {
     fun connectWithWill(willTopic: String, willPayload: ByteArray)
     /** Hands the message to the client; throws when it cannot (e.g. not connected). */
     fun publish(topic: String, payload: ByteArray)
+    /**
+     * Hands over the last message of the session, its NDEATH: after it nothing goes out until the next [connectWithWill].
+     * [close] then leaves in order once this message is written. If it cannot be, it hangs up, and the broker says the will.
+     */
+    fun publishLast(topic: String, payload: ByteArray)
     fun subscribe(topic: String, handler: (ByteArray) -> Unit)
     /** Fired on a successful (re)connect; the session (re)issues NBIRTH here. */
     fun onConnected(handler: (reconnect: Boolean) -> Unit)
@@ -46,6 +51,9 @@ class PahoEdgeNodeTransport(
     private val log = org.slf4j.LoggerFactory.getLogger(PahoEdgeNodeTransport::class.java)
     /** The client of the current session; null before [connectWithWill] and after [close]. */
     @Volatile private var client: MqttAsyncClient? = null
+    /** After [publishLast] until [close]: the client that leaves, and what says that its last message is written. */
+    private class Leaving(val client: MqttAsyncClient, val written: IMqttDeliveryToken?)
+    @Volatile private var leaving: Leaving? = null
     private var onConnectedCb: (Boolean) -> Unit = {}
     private val subs = ConcurrentHashMap<String, (ByteArray) -> Unit>()
 
@@ -107,19 +115,45 @@ class PahoEdgeNodeTransport(
         check(client != null && client.isConnected) { "MQTT client not connected" }
         client.publish(topic, payload, 0, false)
     }
+    override fun publishLast(topic: String, payload: ByteArray) {
+        val client = client ?: return
+        this.client = null
+        leaving = Leaving(client, try { client.publish(topic, payload, 0, false) } catch (e: Exception) {
+            log.warn("last message not handed over: {}", e.toString())
+            null
+        })
+    }
     override fun subscribe(topic: String, handler: (ByteArray) -> Unit) {
         subs[topic] = handler
         client?.takeIf { it.isConnected }?.subscribe(topic, 1) { _, m -> handler(m.payload) }
     }
     override fun onConnected(handler: (Boolean) -> Unit) { onConnectedCb = handler }
     override fun close() {
+        leaving?.let {
+            leaving = null
+            if (written(it.written)) end(it.client) else hangUp(it.client)
+        }
         val client = client ?: return
         this.client = null
         end(client)
     }
 
+    /** Paho drops what it has not written yet when it disconnects, and does not always wait for it, so this does. */
+    private fun written(token: IMqttDeliveryToken?): Boolean =
+        try { token?.waitForCompletion(LAST_WORD_MS); token != null } catch (e: MqttException) { log.warn("last message not written: {}", e.toString()); false }
+
+    /** Without a DISCONNECT, so that the broker publishes the will. */
+    private fun hangUp(client: MqttAsyncClient) {
+        try { if (client.isConnected) client.disconnectForcibly(0, 500, false) } catch (_: Exception) {}
+        try { client.close(true) } catch (_: Exception) {}
+    }
+
     private fun end(client: MqttAsyncClient) {
         try { if (client.isConnected) client.disconnect().waitForCompletion(2000) } catch (_: Exception) {}
         try { client.close() } catch (_: Exception) {}
+    }
+
+    private companion object {
+        const val LAST_WORD_MS = 2_000L
     }
 }
