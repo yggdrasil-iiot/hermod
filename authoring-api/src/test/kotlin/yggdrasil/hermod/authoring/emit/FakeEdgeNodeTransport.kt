@@ -28,6 +28,7 @@ class FakeEdgeNodeTransport(override var connected: Boolean = true) : EdgeNodeTr
         check(!failPublish) { "MQTT client not connected" }
         published += topic to payload
     }
+    override fun publishLast(topic: String, payload: ByteArray) { publish(topic, payload); connected = false }
     override fun subscribe(topic: String, handler: (ByteArray) -> Unit) { subs[topic] = handler }
     override fun onConnected(handler: (Boolean) -> Unit) { onConnectedCb = handler }
     override fun close() { connected = false }
